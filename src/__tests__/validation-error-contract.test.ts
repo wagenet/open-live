@@ -397,26 +397,26 @@ describe('400 validation-error body contract (#722)', () => {
       `);
     });
 
-    it('literal value', async () => {
+    it('wrong type on a boolean field', async () => {
       expect(
         await send('POST', '/api/v1/productions/prod-1/sources', {
           sourceId: 's',
           mixerInput: 'video_in_0',
-          returnFeed: { lowLatency: true },
+          returnFeed: { lowLatency: 'yes' },
         }),
       ).toMatchInlineSnapshot(`
         {
           "error": "Validation error",
           "issues": [
             {
-              "code": "invalid_literal",
-              "expected": false,
-              "message": "Invalid literal value, expected false",
+              "code": "invalid_type",
+              "expected": "boolean",
+              "message": "Expected boolean, received string",
               "path": [
                 "returnFeed",
                 "lowLatency",
               ],
-              "received": true,
+              "received": "string",
             },
           ],
           "statusCode": 400,

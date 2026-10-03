@@ -28,8 +28,8 @@ import { returnModesFor } from './guests.js';
  * `previewWhepUrls`.
  */
 
-// Only `program` / `program-minus` in v1. `low-latency-minus` is a client-side
-// feed choice that is not built in v1 and returns 400 (spec §"Mode changes").
+// Only `program` / `program-minus` change the mix. `low-latency-minus` is a
+// client-side feed choice (play the fast feed) and returns 400 (spec §"Mode changes").
 const ModeBody = z.object({
   mode: z.enum(['program', 'program-minus', 'low-latency-minus']),
 });
@@ -40,23 +40,35 @@ function bearerToken(req: FastifyRequest): string | undefined {
   return auth?.startsWith('Bearer ') ? auth.slice(7) : undefined;
 }
 
-/** Resolve the internal Strom WHEP URL for a production's return on a mixerInput. */
-function returnStromUrl(doc: ProductionDoc, mixerInput: string): string | undefined {
-  return (doc.returnWhepUrls ?? []).find((r) => r.mixerInput === mixerInput)?.url;
+type FeedId = 'picture' | 'fast';
+
+/** Resolve the internal Strom WHEP URL for one of a production's return feeds on a mixerInput. */
+function returnStromUrl(doc: ProductionDoc, mixerInput: string, feed: FeedId = 'picture'): string | undefined {
+  const urls = feed === 'fast' ? doc.fastWhepUrls : doc.returnWhepUrls;
+  return (urls ?? []).find((r) => r.mixerInput === mixerInput)?.url;
 }
+
+/** True when the production is active and has a fast feed for `mixerInput`. */
+function fastFeedLive(doc: ProductionDoc, mixerInput: string): boolean {
+  return doc.status === 'active' && !!doc.stromFlowId && !!returnStromUrl(doc, mixerInput, 'fast');
+}
+
+/** Guest-session field that binds the guest's WHEP session id for a feed. */
+const SESSION_FIELD = { picture: 'returnWhepSessionId', fast: 'fastWhepSessionId' } as const;
 
 /** Builds the crew/guest join-shape view of a return on an input. */
 function returnView(doc: ProductionDoc, mixerInput: string) {
   const assignment = doc.sources.find((s) => s.mixerInput === mixerInput);
   const returnFeed = assignment?.returnFeed;
   const active = doc.status === 'active' && !!doc.stromFlowId;
-  const feeds =
-    active && returnStromUrl(doc, mixerInput)
-      ? [{ id: 'picture' as const, url: `/api/v1/productions/${doc._id}/returns/${encodeURIComponent(mixerInput)}/picture/whep`, video: true }]
-      : [];
+  const base = `/api/v1/productions/${doc._id}/returns/${encodeURIComponent(mixerInput)}`;
+  const feeds: Array<{ id: FeedId; url: string; video: boolean }> = [];
+  if (active && returnStromUrl(doc, mixerInput)) feeds.push({ id: 'picture', url: `${base}/picture/whep`, video: true });
+  const fast = fastFeedLive(doc, mixerInput);
+  if (fast) feeds.push({ id: 'fast', url: `${base}/fast/whep`, video: false });
   return {
     publish: mixerInput,
-    modes: returnModesFor(mixerInput),
+    modes: returnModesFor(mixerInput, fast),
     defaultMode: 'program-minus' as const,
     returnMode: (returnFeed?.synced ?? 'program-minus') as 'program' | 'program-minus',
     feeds,
@@ -67,7 +79,7 @@ function returnView(doc: ProductionDoc, mixerInput: string) {
  * Proxies a WHEP offer to a server-scoped Strom target (`target`, derived from
  * the production doc by the caller — never a client-supplied URL) and scopes
  * teardown back through THIS app (never a raw target param). Shared by the
- * return-picture routes — crew (`/api/v1/productions/...`) and guest alias
+ * return routes (picture and fast feed) — crew (`/api/v1/productions/...`) and guest alias
  * (`/api/v1/guests/:inviteId/...`, issue #423) — and the commentator preview
  * routes; `buildLocation` maps the Strom session id to the caller-appropriate
  * teardown path.
@@ -193,28 +205,30 @@ async function bindWhepSession(
 }
 
 /**
- * Proxies a return-picture WHEP offer (crew route and guest alias). When
- * `guestSession` is set the minted session id is bound to it as
- * `returnWhepSessionId` (issue #380).
+ * Proxies a return WHEP offer for the picture or fast feed (crew route and
+ * guest alias). When `guestSession` is set the minted session id is bound to it
+ * under the feed's own field (`returnWhepSessionId` / `fastWhepSessionId`,
+ * issue #380), so neither feed's id tears down the other.
  */
-function proxyReturnPictureWhep(args: {
+function proxyReturnWhep(args: {
   reply: FastifyReply;
   doc: ProductionDoc;
   mixerInput: string;
+  feed: FeedId;
   offerSdp: string;
   buildLocation: (sessionId: string) => string;
   guestSession?: GuestSessionDoc;
 }): Promise<FastifyReply> {
-  const { mixerInput, guestSession, ...rest } = args;
+  const { mixerInput, guestSession, feed, ...rest } = args;
   return proxyScopedWhep({
     ...rest,
-    target: returnStromUrl(args.doc, mixerInput),
+    target: returnStromUrl(args.doc, mixerInput, feed),
     feed: 'Return',
-    logName: 'return picture WHEP',
+    logName: feed === 'fast' ? 'return fast WHEP' : 'return picture WHEP',
     bindGuestSession: guestSession
       ? {
           session: guestSession,
-          apply: (doc, sessionId) => ({ ...doc, returnWhepSessionId: sessionId, updatedAt: new Date().toISOString() }),
+          apply: (doc, sessionId) => ({ ...doc, [SESSION_FIELD[feed]]: sessionId, updatedAt: new Date().toISOString() }),
         }
       : undefined,
   });
@@ -290,51 +304,54 @@ const returnsRoutes: FastifyPluginAsync = async (fastify) => {
   );
 
   // -------------------------------------------------------------------------
-  // Crew — POST/DELETE the picture WHEP feed (signaling proxy, server-scoped)
+  // Crew — POST/DELETE the picture and fast WHEP feeds (signaling proxy, server-scoped)
   // -------------------------------------------------------------------------
-  fastify.post<{ Params: { id: string; mixerInput: string } }>(
-    '/api/v1/productions/:id/returns/:mixerInput/picture/whep',
-    { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
-    async (req, reply) => {
-      let doc: ProductionDoc;
-      try {
-        doc = await getDb().get(req.params.id);
-      } catch {
-        return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
-      }
-      return proxyReturnPictureWhep({
-        reply,
-        doc,
-        mixerInput: req.params.mixerInput,
-        offerSdp: req.body as string,
-        buildLocation: (sessionId) =>
-          `/api/v1/productions/${doc._id}/returns/${encodeURIComponent(req.params.mixerInput)}/picture/whep/${sessionId}`,
-        guestSession: req.guestScope?.session,
-      });
-    },
-  );
-
-  fastify.delete<{ Params: { id: string; mixerInput: string; sessionId: string } }>(
-    '/api/v1/productions/:id/returns/:mixerInput/picture/whep/:sessionId',
-    async (req, reply) => {
-      // Guest callers may only tear down the WHEP session bound to THEIR OWN
-      // live session (issue #380) — the crew/API_KEY path below (unbound,
-      // origin + :sessionId) is unchanged and still available to full-access
-      // callers, who are trusted operators scoped by the shared API_KEY.
-      if (req.guestScope) {
-        if (req.guestScope.session.returnWhepSessionId !== req.params.sessionId) {
-          return reply.status(403).send({ error: 'Session does not belong to this guest', statusCode: 403 });
+  for (const feed of ['picture', 'fast'] as const) {
+    fastify.post<{ Params: { id: string; mixerInput: string } }>(
+      `/api/v1/productions/:id/returns/:mixerInput/${feed}/whep`,
+      { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+      async (req, reply) => {
+        let doc: ProductionDoc;
+        try {
+          doc = await getDb().get(req.params.id);
+        } catch {
+          return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
         }
-      }
-      let doc: ProductionDoc;
-      try {
-        doc = await getDb().get(req.params.id);
-      } catch {
-        return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
-      }
-      return teardownScopedWhep(reply, returnStromUrl(doc, req.params.mixerInput), req.params.sessionId);
-    },
-  );
+        return proxyReturnWhep({
+          reply,
+          doc,
+          mixerInput: req.params.mixerInput,
+          feed,
+          offerSdp: req.body as string,
+          buildLocation: (sessionId) =>
+            `/api/v1/productions/${doc._id}/returns/${encodeURIComponent(req.params.mixerInput)}/${feed}/whep/${sessionId}`,
+          guestSession: req.guestScope?.session,
+        });
+      },
+    );
+
+    fastify.delete<{ Params: { id: string; mixerInput: string; sessionId: string } }>(
+      `/api/v1/productions/:id/returns/:mixerInput/${feed}/whep/:sessionId`,
+      async (req, reply) => {
+        // Guest callers may only tear down the WHEP session bound to THEIR OWN
+        // live session (issue #380) — the crew/API_KEY path below (unbound,
+        // origin + :sessionId) is unchanged and still available to full-access
+        // callers, who are trusted operators scoped by the shared API_KEY.
+        if (req.guestScope) {
+          if (req.guestScope.session[SESSION_FIELD[feed]] !== req.params.sessionId) {
+            return reply.status(403).send({ error: 'Session does not belong to this guest', statusCode: 403 });
+          }
+        }
+        let doc: ProductionDoc;
+        try {
+          doc = await getDb().get(req.params.id);
+        } catch {
+          return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
+        }
+        return teardownScopedWhep(reply, returnStromUrl(doc, req.params.mixerInput, feed), req.params.sessionId);
+      },
+    );
+  }
 
   // -------------------------------------------------------------------------
   // Crew — POST/DELETE a commentator preview WHEP feed (server-scoped)
@@ -429,7 +446,7 @@ const returnsRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.send({
         mixerInput: slot.mixerInput,
         mode: slot.assignment.returnFeed!.synced,
-        modes: returnModesFor(slot.mixerInput),
+        modes: returnModesFor(slot.mixerInput, fastFeedLive(slot.production, slot.mixerInput)),
         defaultMode: 'program-minus' as const,
       });
     },
@@ -453,44 +470,47 @@ const returnsRoutes: FastifyPluginAsync = async (fastify) => {
   );
 
   // -------------------------------------------------------------------------
-  // Guest — return-picture WHEP aliases (token-authed; issue #423)
+  // Guest — return WHEP aliases, picture and fast (token-authed; issue #423)
   // -------------------------------------------------------------------------
   // The crew signaling proxy under /api/v1/productions/... is unreachable from a
   // guest page on OSC, where the ingress gate only passes `^/api/v1/guests`
   // (osaas-app#6143). These aliases mirror the crew POST/DELETE exactly — same
   // server-scoped Strom target, same teardown binding — but keyed by :inviteId
   // with the mixerInput taken from the guest's live session.
-  fastify.post<{ Params: { inviteId: string } }>(
-    '/api/v1/guests/:inviteId/returns/picture/whep',
-    { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
-    async (req, reply) => {
-      const slot = await guestReturnSlot(req, reply);
-      if (!slot) return reply;
-      return proxyReturnPictureWhep({
-        reply,
-        doc: slot.production,
-        mixerInput: slot.mixerInput,
-        offerSdp: req.body as string,
-        buildLocation: (sessionId) =>
-          `/api/v1/guests/${req.params.inviteId}/returns/picture/whep/${sessionId}`,
-        guestSession: slot.session,
-      });
-    },
-  );
+  for (const feed of ['picture', 'fast'] as const) {
+    fastify.post<{ Params: { inviteId: string } }>(
+      `/api/v1/guests/:inviteId/returns/${feed}/whep`,
+      { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+      async (req, reply) => {
+        const slot = await guestReturnSlot(req, reply);
+        if (!slot) return reply;
+        return proxyReturnWhep({
+          reply,
+          doc: slot.production,
+          mixerInput: slot.mixerInput,
+          feed,
+          offerSdp: req.body as string,
+          buildLocation: (sessionId) =>
+            `/api/v1/guests/${req.params.inviteId}/returns/${feed}/whep/${sessionId}`,
+          guestSession: slot.session,
+        });
+      },
+    );
 
-  fastify.delete<{ Params: { inviteId: string; sessionId: string } }>(
-    '/api/v1/guests/:inviteId/returns/picture/whep/:sessionId',
-    async (req, reply) => {
-      const slot = await guestReturnSlot(req, reply);
-      if (!slot) return reply;
-      // A guest may only tear down the WHEP session bound to THEIR OWN live
-      // session (issue #380) — never another guest's :sessionId.
-      if (slot.session.returnWhepSessionId !== req.params.sessionId) {
-        return reply.status(403).send({ error: 'Session does not belong to this guest', statusCode: 403 });
-      }
-      return teardownScopedWhep(reply, returnStromUrl(slot.production, slot.mixerInput), req.params.sessionId);
-    },
-  );
+    fastify.delete<{ Params: { inviteId: string; sessionId: string } }>(
+      `/api/v1/guests/:inviteId/returns/${feed}/whep/:sessionId`,
+      async (req, reply) => {
+        const slot = await guestReturnSlot(req, reply);
+        if (!slot) return reply;
+        // A guest may only tear down the WHEP session bound to THEIR OWN live
+        // session (issue #380) — never another guest's :sessionId.
+        if (slot.session[SESSION_FIELD[feed]] !== req.params.sessionId) {
+          return reply.status(403).send({ error: 'Session does not belong to this guest', statusCode: 403 });
+        }
+        return teardownScopedWhep(reply, returnStromUrl(slot.production, slot.mixerInput, feed), req.params.sessionId);
+      },
+    );
+  }
 
   // -------------------------------------------------------------------------
   // Guest — commentator preview WHEP (token-authed; spec §"Commentator preview")
