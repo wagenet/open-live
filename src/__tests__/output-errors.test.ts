@@ -689,7 +689,7 @@ describe('stops and reactivation clear the entries and the status (AC 5)', () =>
     mockActivateStromFlow.mockResolvedValue({
       flowId: 'flow-2', mixerBlockId: null, audioMixerBlockId: null, loudnessMainBlockId: null,
       inputRecorders: [], warnings: [], sourceOffsetBlockIds: {}, sourceAudioOffsetBlockIds: {}, clipPlayerBlockIds: {},
-      returnBuses: [], returnWhepEntries: [], previewWhepEntries: [], mixerInputMap: {}, outputBlocks: newBlocks,
+      returnBuses: [], returnWhepEntries: [], previewWhepEntries: [], fastWhepEntries: [], mixerInputMap: {}, outputBlocks: newBlocks,
     });
     stromFlows.set('flow-2', true);
     const res = await app.inject({ method: 'POST', url: `/api/v1/productions/${PROD}/activate` });

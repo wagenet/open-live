@@ -9,6 +9,7 @@ import { retireActiveTamsKeys } from '../lib/tams-credentials.js';
 import type { ProductionDoc } from '../db/types.js';
 import { trackProductionFlow } from './flow-health.js';
 import { runDeactivation } from '../routes/productions.js';
+import { removeOrphanConversationFlows } from '../lib/fast-returns.js';
 
 /**
  * Startup reconciliation: cross-reference each production's stored stromFlowId
@@ -39,9 +40,10 @@ export async function reconcileProductionStatuses(
   let liveFlows: import('../lib/strom.js').Flow[];
   let liveFlowIds: Set<string>;
   let runningFlowIds: Set<string>;
+  let strom: StromClient;
   try {
     const stromToken = await getStromToken(config.stromToken);
-    const strom = new StromClient({ baseUrl: config.stromUrl, token: stromToken });
+    strom = new StromClient({ baseUrl: config.stromUrl, token: stromToken });
     ({ flows: liveFlows } = await strom.flows.list());
     liveFlowIds = new Set(liveFlows.map((f) => f.id));
     runningFlowIds = new Set(liveFlows.filter((f) => f.running === true).map((f) => f.id));
@@ -49,6 +51,12 @@ export async function reconcileProductionStatuses(
   } catch (err) {
     log.warn({ err }, '[reconcile] Could not reach Strom — skipping');
     return;
+  }
+
+  // A conversation flow (fast return feeds) lives only as long as its program
+  // flow; remove any whose program flow is gone.
+  for (const flowId of await removeOrphanConversationFlows(strom, liveFlows)) {
+    log.info({ flowId }, '[reconcile] Removed orphaned conversation flow');
   }
 
   // Build a map from production ID → flow ID using the description tag every

@@ -370,6 +370,8 @@ function deactivatedDoc(
     returnBuses: undefined,
     returnWhepUrls: undefined,
     previewWhepUrls: undefined,
+    fastWhepUrls: undefined,
+    fastFeedRouter: undefined,
     intercomProductionId: undefined,
     intercomManagerOrigin: undefined,
     // TAMS capture (OL-81 #648, spec tams-capture.md §4.6 "Deactivate"): the
@@ -1277,6 +1279,13 @@ async function runActivationFlow(
                 endpointId,
               }))
             : undefined;
+        // Audio-only fast return endpoints (returnFeed.lowLatency), in the
+        // production's conversation flow.
+        const fastWhepUrls = activation.fastWhepEntries.map(({ mixerInput, endpointId }) => ({
+          mixerInput,
+          url: `${config.stromUrl}/whep/${endpointId}`,
+          endpointId,
+        }));
 
         // Commentator preview WHEP endpoints — same shape and server-side-only
         // use as returnWhepUrls (the preview routes derive the Strom target from
@@ -1303,6 +1312,9 @@ async function runActivationFlow(
           whepOutputUrls: whepOutputUrls && whepOutputUrls.length > 0 ? whepOutputUrls : undefined,
           ...(returnWhepUrls && returnWhepUrls.length > 0 && { returnWhepUrls }),
           previewWhepUrls: previewWhepUrls.length > 0 ? previewWhepUrls : undefined,
+          // Always written: an earlier run's fast feed must not outlive a run without one.
+          fastWhepUrls: fastWhepUrls.length > 0 ? fastWhepUrls : undefined,
+          fastFeedRouter: activation.fastFeedRouter,
           ...(activation.returnBuses.length > 0 && { returnBuses: activation.returnBuses }),
           tally: initialTally,
           ...(audioMixerBlockId !== undefined && { audioMixerBlockId }),

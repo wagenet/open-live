@@ -160,6 +160,7 @@ function makeActivationResult(flowId: string, mixerBlockId: string) {
     returnBuses: [],
     returnWhepEntries: [],
     previewWhepEntries: [],
+    fastWhepEntries: [],
     mixerInputMap: {},
     warnings: [],
   };

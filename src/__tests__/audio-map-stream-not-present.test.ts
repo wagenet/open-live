@@ -261,7 +261,7 @@ describe('activation reports a selected stream the feed does not carry (#591)', 
     return {
       flowId: FLOW, mixerBlockId: null, audioMixerBlockId: null, loudnessMainBlockId: null,
       inputRecorders: [], warnings: [], sourceOffsetBlockIds: {}, sourceAudioOffsetBlockIds: {}, clipPlayerBlockIds: {},
-      returnBuses: [], returnWhepEntries: [], previewWhepEntries: [], mixerInputMap: {},
+      returnBuses: [], returnWhepEntries: [], previewWhepEntries: [], fastWhepEntries: [], mixerInputMap: {},
       audioMapInputs: [INPUT],
     };
   }

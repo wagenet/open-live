@@ -76,7 +76,7 @@ function activationResult() {
   return {
     flowId: 'flow-prod', mixerBlockId: null, audioMixerBlockId: null, loudnessMainBlockId: null, warnings: [],
     sourceOffsetBlockIds: {}, sourceAudioOffsetBlockIds: {}, clipPlayerBlockIds: {}, returnBuses: [],
-    returnWhepEntries: [], previewWhepEntries: [], whepOutputEntries: [], mixerInputMap: {},
+    returnWhepEntries: [], previewWhepEntries: [], fastWhepEntries: [], whepOutputEntries: [], mixerInputMap: {},
   };
 }
 
