@@ -16,6 +16,8 @@
  * — the production has no recorder, RTMP or SRT output, so nothing consumes that encode any more.
  * The fixture uses deterministic UUIDs rather than `<id-N>` placeholders, and the encoder is
  * dropped after every id is assigned, so no other id changed. Nothing else was changed.
+ * Also amended for Eyevinn/strom#1325: `arrival_retiming: false` was added BY HAND to its
+ * `builtin.mpegtssrt_input` blocks.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -185,6 +187,7 @@ describe('activateStromFlow — multi-track audio (#681)', () => {
     expect(input['properties']).toEqual({
       srt_uri: 'srt://192.0.2.10:9000?mode=caller',
       latency: 125,
+      arrival_retiming: false,
       num_audio_tracks: 3,
       map_audio_by_pid: true,
     });
@@ -268,7 +271,7 @@ describe('activateStromFlow — multi-track audio (#681)', () => {
       NO_PID_STROM,
     );
     const input = blocks.find((b) => b['block_definition_id'] === 'builtin.mpegtssrt_input')!;
-    expect(input['properties']).toEqual({ srt_uri: 'srt://192.0.2.10:9000?mode=caller', latency: 125 });
+    expect(input['properties']).toEqual({ srt_uri: 'srt://192.0.2.10:9000?mode=caller', latency: 125, arrival_retiming: false });
     expect(mixerProps['num_channels']).toBe(3);
     expect(links.some((l) => /:audio_out_[1-9]/.test(l.from))).toBe(false);
     expect(feeder(links, `${audioMixerId}:input_1`)).toBe('b-audio-offset-0-multitra:out');

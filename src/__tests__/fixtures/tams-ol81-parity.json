@@ -230,7 +230,8 @@
           "name": "SRT Input (V0)",
           "properties": {
             "srt_uri": "srt://10.0.0.1:9001?mode=caller",
-            "latency": 125
+            "latency": 125,
+            "arrival_retiming": false
           },
           "position": {
             "x": -250,
@@ -267,7 +268,8 @@
           "name": "SRT Input (V1)",
           "properties": {
             "srt_uri": "srt://10.0.0.3:9003?mode=caller",
-            "latency": 125
+            "latency": 125,
+            "arrival_retiming": false
           },
           "position": {
             "x": -250,
@@ -304,7 +306,8 @@
           "name": "SRT Input (V2)",
           "properties": {
             "srt_uri": "srt://10.0.0.2:9002?mode=caller",
-            "latency": 125
+            "latency": 125,
+            "arrival_retiming": false
           },
           "position": {
             "x": -250,
@@ -936,7 +939,8 @@
           "name": "SRT Input (V0)",
           "properties": {
             "srt_uri": "srt://10.0.0.1:9001?mode=caller",
-            "latency": 125
+            "latency": 125,
+            "arrival_retiming": false
           },
           "position": {
             "x": -250,
@@ -973,7 +977,8 @@
           "name": "SRT Input (V1)",
           "properties": {
             "srt_uri": "srt://10.0.0.2:9002?mode=caller",
-            "latency": 125
+            "latency": 125,
+            "arrival_retiming": false
           },
           "position": {
             "x": -250,

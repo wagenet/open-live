@@ -409,7 +409,8 @@
         "name": "SRT Input (V0)",
         "properties": {
           "srt_uri": "srt://192.0.2.10:9000?mode=caller",
-          "latency": 125
+          "latency": 125,
+          "arrival_retiming": false
         },
         "position": {
           "x": -250,
@@ -448,7 +449,8 @@
           "srt_uri": "srt://192.0.2.10:9000?mode=caller",
           "latency": 125,
           "num_audio_tracks": 3,
-          "map_audio_by_pid": true
+          "map_audio_by_pid": true,
+          "arrival_retiming": false
         },
         "position": {
           "x": -250,
