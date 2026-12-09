@@ -201,6 +201,35 @@ describe('activateStromFlow — mixer min_upstream_latency', () => {
   });
 });
 
+describe('activateStromFlow — SRT input arrival retiming', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sourceDocs.clear();
+    graphicsGet.mockRejectedValue(new Error('not found'));
+  });
+
+  it('turns arrival retiming off on MPEG-TS SRT inputs and leaves EFP inputs alone', async () => {
+    const { activateStromFlow } = await import('../lib/flow-generator.js');
+    const strom = makeStromClient();
+    sourceDocs.set('src-cam', { _id: 'src-cam', type: 'source', name: 'Cam', streamType: 'srt', address: 'srt://:5000?mode=listener', latency: 500 });
+    sourceDocs.set('src-efp', { _id: 'src-efp', type: 'source', name: 'EFP', streamType: 'efp', address: 'srt://:5001?mode=listener' });
+
+    await activateStromFlow(
+      makeProduction([
+        { sourceId: 'src-cam', mixerInput: 'video_in_0' },
+        { sourceId: 'src-efp', mixerInput: 'video_in_1' },
+      ]) as never,
+      strom as never,
+    );
+
+    const blocks = strom.capturedFlows[0]!['blocks'] as Array<Record<string, unknown>>;
+    const props = (defn: string) =>
+      blocks.find((b) => b['block_definition_id'] === defn)!['properties'] as Record<string, unknown>;
+    expect(props('builtin.mpegtssrt_input')).toMatchObject({ latency: 500, arrival_retiming: false });
+    expect(props('builtin.efpsrt_input')).not.toHaveProperty('arrival_retiming');
+  });
+});
+
 describe('activateStromFlow — DSK graphic alpha mode', () => {
   const GRAPHICS: Record<string, unknown> = {
     'gfx-lower-third': { _id: 'gfx-lower-third', type: 'graphic', name: 'Lower third', url: 'https://example.com/l3.html' },
