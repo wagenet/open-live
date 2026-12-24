@@ -8,7 +8,7 @@ import type { ProductionDoc, ClipState, SourceDoc, GuestSessionState } from '../
 import { getTally, setTally, subscribe, unsubscribe, broadcast, nextSeq, currentSeq, getOperatorSockets, getSockets, beginSnapshot, endSnapshot } from '../services/tally.service.js';
 import {
   cueClip, playClip, stopClip, pauseClip, seekClip,
-  resolveClipSource, resolveCueSource, resolvePersistedCueSource, assertSlotNotPlaying, ClipSlotPlayingError, resolveClipTarget,
+  resolveClipSource, resolveCueSource, resolvePersistedCueSource, assertSlotNotPlaying, ClipSlotPlayingError, ClipCueSupersededError, dropWaitingCues, resolveClipTarget,
   ClipNotFoundError, ClipNotActivatedError, ClipNotCuedError, ClipMediaError,
 } from '../lib/clip-control.js';
 import { getClipStateEntry, getAllClipStates, setClipStateEntry, clearClipState } from '../services/clip-state.service.js';
@@ -1546,6 +1546,7 @@ export function clearClipStateForProduction(productionId: string): void {
     }
   }
   clearClipState(productionId)
+  dropWaitingCues(productionId)
 }
 
 /**
@@ -3424,6 +3425,7 @@ export async function handleMessage(
           err instanceof ClipNotActivatedError ||
           err instanceof ClipNotCuedError ||
           err instanceof ClipSlotPlayingError ||
+          err instanceof ClipCueSupersededError ||
           err instanceof ClipMediaError
         ) {
           errText = err.message;
@@ -3431,9 +3433,10 @@ export async function handleMessage(
           errText = `Clip: ${stromErrorMessage(err)}`;
         }
         // Also record + broadcast the error transition so subscribers converge.
-        // Exception: the on-air guard rejects BEFORE touching the player, so the
-        // playing clip's tracked state must stay intact (NACK/ERROR only).
-        if (!(err instanceof ClipSlotPlayingError)) {
+        // Exception: the on-air guard and a superseded Cue stop BEFORE touching
+        // the player, so the slot's tracked state must stay intact (NACK/ERROR
+        // only).
+        if (!(err instanceof ClipSlotPlayingError || err instanceof ClipCueSupersededError)) {
           const errorState: ClipState = { mixerInput, state: 'error', error: errText };
           setClipStateEntry(productionId, errorState);
           broadcast(productionId, { type: 'CLIP_STATE', ...errorState });
@@ -4085,6 +4088,8 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
           // the cue point and MUST NOT auto-play. A watcher leaves the re-cue
           // (a Strom write) to the next operator connect.
           const persistedCue = connectDoc.clipCues?.[mixerInput];
+          // An operator command overtook the re-cue and will report the state.
+          let overtaken = false;
           if (persistedCue && !watchOnly) {
             try {
               if (!clipStrom) clipStrom = await makeStromClient();
@@ -4093,7 +4098,7 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
               const source = await resolvePersistedCueSource(connectDoc, mixerInput, persistedCue.clipId, (sid) => getSourcesDb().get(sid) as Promise<SourceDoc>);
               // Re-cue Strom (setPlaylist + goto) so the player is actually ready
               // at the cue point, then seek to a non-zero cue position if any.
-              await cueClip(clipStrom, connectDoc, source, mixerInput, source._id);
+              await cueClip(clipStrom, connectDoc, source, mixerInput, source._id, { restore: true });
               if (persistedCue.positionMs && persistedCue.positionMs > 0) {
                 await clipStrom.player.seek(connectDoc.stromFlowId!, resolveClipTarget(connectDoc, mixerInput).blockId, { position_ns: persistedCue.positionMs * 1e6 });
               }
@@ -4109,6 +4114,7 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
               continue;
             } catch (err) {
               console.warn(`[controller] clip cue restore error (${mixerInput}):`, String(err));
+              overtaken = err instanceof ClipCueSupersededError;
               // Fall through to Strom live-state restore below.
             }
           }
@@ -4125,7 +4131,8 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
               ...(player.duration_ns !== undefined ? { durationMs: Math.round(player.duration_ns / 1e6) } : {}),
             };
             // Not cached for a watcher: a warm registry would skip the operator's cue restore.
-            if (!watchOnly) setClipStateEntry(id, state);
+            // Nor over a command that overtook the re-cue.
+            if (!watchOnly && !overtaken) setClipStateEntry(id, state);
             socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
           } catch (err) {
             console.warn(`[controller] clip state connect sync error (${mixerInput}):`, String(err));

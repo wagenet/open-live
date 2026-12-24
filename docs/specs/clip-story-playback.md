@@ -109,7 +109,7 @@ POST /api/v1/productions/:id/clips/:mixerInput/cue
   body: { clipId?: string }        # clipId = clip SOURCE id to load (see "Change clips" below)
   200 → ClipState
   404 → { error: 'Production not found' } | { error: 'Clip source not found' }  # incl. clipId unknown / not a clip source
-  409 → { error: 'Production is not activated' } | { error: 'Clip slot is playing; ...' }
+  409 → { error: 'Production is not activated' } | { error: 'Clip slot is playing; ...' } | { error: 'Cue dropped: ...' }
 
 POST /api/v1/productions/:id/clips/:mixerInput/play
   body: { }                        # play the currently cued clip

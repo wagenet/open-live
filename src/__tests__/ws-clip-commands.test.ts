@@ -15,7 +15,7 @@
  * controllable per test.
  */
 
-import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -701,4 +701,104 @@ describe('clip playback stall watchdog (issue #351)', () => {
 
     expect(clipStates().find((m) => m.state === 'error')).toBeUndefined();
   }, 10000);
+});
+
+describe('CLIP_CUE overtaken while its clip URL is slow to answer', () => {
+  const SLOW = 'src-slow';
+  let release: (status?: number) => void;
+  let interceptor: typeof fetch;
+  let preflight = vi.fn();
+
+  beforeEach(() => {
+    preflight = vi.fn();
+    sourceDocs.set(SLOW, makeSourceDoc({ _id: SLOW, address: JSON.stringify({ type: 'url', url: CLIP_URL_B }) }));
+    interceptor = globalThis.fetch;
+    const answer = new Promise<number | undefined>((resolve) => { release = resolve; });
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== CLIP_URL_B) return interceptor(input, init);
+      preflight();
+      return new Response(null, { status: (await answer) ?? 200 });
+    }) as typeof fetch;
+    playerState = { state: 'paused', duration_ns: 12_000_000_000, position_ns: 0 };
+  });
+  afterEach(() => { globalThis.fetch = interceptor; });
+
+  const playlists = () => playerReqs('playlist').map((r) => (r.body as { files: string[] }).files[0]);
+  const lastState = () => clipStates().at(-1);
+  const cueSlow = () => send({ type: 'CLIP_CUE', mixerInput: 'video_in_0', clipId: SLOW });
+
+  /** Cues the assigned clip, then starts a Cue of the slow one and lets it reach the preflight. */
+  async function pendingCue(): Promise<{ done: Promise<void> }> {
+    await send({ type: 'CLIP_CUE', mixerInput: 'video_in_0' });
+    stromRequests.length = 0;
+    const done = cueSlow();
+    await vi.waitFor(() => expect(preflight).toHaveBeenCalled());
+    return { done };
+  }
+
+  it('leaves the slot alone once the earlier clip has been played', async () => {
+    const { done } = await pendingCue();
+    playerState = { state: 'playing', duration_ns: 12_000_000_000, position_ns: 1_000_000_000 };
+    await send({ type: 'CLIP_PLAY', mixerInput: 'video_in_0' });
+    release();
+    await done;
+    expect(playlists()).toEqual([]);
+    expect(lastState()).toMatchObject({ state: 'playing', clipId: 'src-clip' });
+    expect(errorFrames().at(-1)?.error).toMatch(/Cue dropped/);
+  });
+
+  it.each(['CLIP_PAUSE', 'CLIP_STOP', 'CLIP_SEEK'])('is dropped by %s', async (type) => {
+    const { done } = await pendingCue();
+    await send({ type, mixerInput: 'video_in_0', ...(type === 'CLIP_SEEK' ? { positionMs: 1000 } : {}) });
+    release();
+    await done;
+    expect(playlists()).toEqual([]);
+    expect(lastState()?.state).not.toBe('error');
+    expect(errorFrames().at(-1)?.error).toMatch(/Cue dropped/);
+  });
+
+  it('does not replace a newer cue of the slot', async () => {
+    const { done } = await pendingCue();
+    await send({ type: 'CLIP_CUE', mixerInput: 'video_in_0' });
+    release();
+    await done;
+    expect(playlists()).toEqual([CLIP_URL]);
+    expect(lastState()).toMatchObject({ state: 'cued', clipId: 'src-clip' });
+  });
+
+  it('does not mark the slot failed when the overtaken cue then fails', async () => {
+    const { done } = await pendingCue();
+    await send({ type: 'CLIP_STOP', mixerInput: 'video_in_0' });
+    release(404);
+    await done;
+    expect(lastState()?.state).not.toBe('error');
+    expect(errorFrames().at(-1)?.error).toMatch(/Cue dropped/);
+  });
+
+  it('is refused when the slot is found playing after the wait', async () => {
+    const { done } = await pendingCue();
+    playerState = { state: 'playing', duration_ns: 12_000_000_000, position_ns: 1_000_000_000 };
+    release();
+    await done;
+    expect(playlists()).toEqual([]);
+    expect(errorFrames().at(-1)?.error).toMatch(/slot is playing/);
+  });
+
+  it('is dropped by a deactivation, leaving the next flow unmarked', async () => {
+    const { done } = await pendingCue();
+    clearClipStateForProduction(PROD);
+    release(404);
+    await done;
+    expect(playlists()).toEqual([]);
+    expect(lastState()?.state).not.toBe('error');
+    expect(errorFrames().at(-1)?.error).toMatch(/Cue dropped/);
+  });
+
+  it('lands when no other command reaches the slot', async () => {
+    const { done } = await pendingCue();
+    release();
+    await done;
+    expect(playlists()).toEqual([CLIP_URL_B]);
+    expect(lastState()).toMatchObject({ state: 'cued', clipId: SLOW });
+  });
 });
