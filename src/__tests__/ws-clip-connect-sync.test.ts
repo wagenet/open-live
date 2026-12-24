@@ -327,6 +327,17 @@ describe('reconnect re-cue beside operator commands', () => {
     expect(messages.some((m) => m.type === 'SNAPSHOT_END')).toBe(true);
   });
 
+  it('sends the socket what a REST cue recorded while the re-cue waited', async () => {
+    const held = hold(CLIP_URL);
+    const connected = connectAndCollect(PROD, 2000);
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    const res = await app.inject({ method: 'POST', url: `/api/v1/productions/${PROD}/clips/video_in_0/cue`, payload: { clipId: 'src-b' } });
+    expect(res.statusCode).toBe(200);
+    release();
+    const messages = await connected;
+    expect(messages.filter((m) => m.type === 'CLIP_STATE').at(-1)).toMatchObject({ state: 'cued', clipId: 'src-b' });
+  });
+
   it('waits at most 5 s for the clip URL whatever the operator limit is', async () => {
     const { config } = await import('../config.js');
     const was = config.clipPreflightTimeoutMs;

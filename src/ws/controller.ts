@@ -4374,7 +4374,7 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
           // the cue point and MUST NOT auto-play. A watcher leaves the re-cue
           // (a Strom write) to the next operator connect.
           const persistedCue = connectDoc.clipCues?.[mixerInput];
-          // An operator command overtook the re-cue and will report the state.
+          // A command or a deactivation overtook the re-cue.
           let overtaken = false;
           if (persistedCue && !watchOnly) {
             try {
@@ -4419,7 +4419,9 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
             // Not cached for a watcher: a warm registry would skip the operator's cue restore.
             // Nor over a command that overtook the re-cue.
             if (!watchOnly && !overtaken) setClipStateEntry(id, state);
-            socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
+            // REST commands do not broadcast, so send what one of them recorded.
+            const current = (overtaken && getClipStateEntry(id, mixerInput)) || state;
+            socket.send(JSON.stringify({ type: 'CLIP_STATE', ...current }));
           } catch (err) {
             console.warn(`[controller] clip state connect sync error (${mixerInput}):`, String(err));
           }

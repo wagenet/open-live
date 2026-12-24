@@ -230,14 +230,17 @@ function claimSlot(flowId: string, blockId: string): void {
 /** How many times each production's clip state has been cleared (deactivation). */
 const clearedProductions = new Map<string, number>();
 
-/** Drops every Cue still waiting in a production. Its next flow has new slot keys. */
+/**
+ * Drops every Cue still waiting in a production: called at deactivation and
+ * again at activation, since a Cue can be accepted while the flow is stopping.
+ */
 export function dropWaitingCues(productionId: string): void {
   clearedProductions.set(productionId, (clearedProductions.get(productionId) ?? 0) + 1);
 }
 
 /**
  * Returns a check that, since this call, no operator command has reached the
- * slot and the production has not been deactivated.
+ * slot and the production has not been deactivated or activated.
  */
 function watchSlot(productionId: string, flowId: string, blockId: string): () => boolean {
   const key = `${flowId}/${blockId}`;
