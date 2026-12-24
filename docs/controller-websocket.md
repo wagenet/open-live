@@ -346,6 +346,14 @@ checks close this gap, all implemented in the shared `src/lib/clip-control.ts` /
    advanced' }` instead of being left `playing` indefinitely. Both the WS `CLIP_PLAY` handler
    and the REST `POST .../play` endpoint start this poll on a successful play.
 
+The preflight can last as long as its timeout, and the slot may be put on air meanwhile. So a cue
+checks again after it: one that a later cue, play, pause, stop or seek of the slot, or a
+deactivation, has overtaken, or that finds the slot playing, ends without touching the player. The sender gets the refusal
+(`NACK`, or `ERROR` without a `cmdId`; 409 over REST) and the slot's `CLIP_STATE` is left as it
+was. The reconnect re-cue gives way to such commands in the same way, and waits at most 5 s for
+the URL whatever `CLIP_PREFLIGHT_TIMEOUT_MS` is, since the socket gets no broadcasts until it
+ends.
+
 4. **Pipeline-error mapping (while playing, issue #360).** The clip relay
    (`src/services/clip-relay.ts`) subscribes to Strom's `PipelineError` event on the flow
    WebSocket it already holds. When the failing element's `source` resolves to a clip player
