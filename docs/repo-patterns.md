@@ -1045,3 +1045,18 @@ failure of the mixer's own parts (`block_id` = the mixer block, `part: "input"`)
 `'stopped'` is sticky for the activation: a later `PipelineError` updates the entry's text and count
 but never reverts it. Look up `contained.block_id`, not the `source` prefix — they agree today, but
 `block_id` is the field Strom defines for this.
+
+## A channel's mute is `ch{N}_to_main` AND its assigned `ch{N}_to_grp{G}` sends
+
+Strom's mixer sends each channel to MAIN (`ch{N}_to_main`) and to each group bus
+(`ch{N}_to_grp{G}`), and every group bus feeds MAIN. Closing only `to_main` (the manual mute and
+AFV routing until #730) leaves a grouped channel audible in the program through the group. So the
+effective group send is `assigned && routed`: AUDIO_SET mute, AFV_SET and `applyAudioFollow`
+write the assigned groups' `to_grp` keys in the same update as `to_main` (via `groupSendProps()`,
+with the same ramp overrides), and GRP_SEND_SET sends `enabled && routed` to Strom while caching
+and broadcasting the operator's `enabled` unchanged. The assignment lives only in the in-memory
+`grpSendByProduction`, so the first-connect/reactivation init closes every group send (from the
+mixer block's `num_groups`) to match the GRP_STATE_RESET clients get. Never mute with
+`ch{N}_mute` for this — it also silences post-fader aux sends, PFL and meters. Any new path that
+writes `ch{N}_to_main` must gate the channel's group sends the same way
+(`src/__tests__/ws-mute-group-sends.test.ts`).
