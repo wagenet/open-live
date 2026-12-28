@@ -25,8 +25,9 @@ this as a first-class surface that carries live production commands.
 
 **Read-only observers should connect watch-only** (see [Watch-only connections](#watch-only-connections)).
 A plain connection that never sends anything is still an operator connection: if it is
-the first one after (re)activation it runs the audio-mixer reset, and it keeps the
-production alive against the idle watchdog.
+the first one after (re)activation it can write to Strom (persisted audio
+processing and PiP layout), and it keeps the production alive against the idle
+watchdog.
 
 ## Watch-only connections
 
@@ -40,8 +41,9 @@ connection:
 - receives the same connect-time snapshot (ending in `SNAPSHOT_END`) and every broadcast;
 - may not send commands. Every inbound frame is answered with a `NACK` (when it carries a
   `cmdId`) or an `ERROR`, and has no effect. This includes `KEEP_ALIVE`;
-- never runs the first-connect audio-mixer reset. That still happens on the first
-  operator connection, however many watchers connected before it;
+- never reads the mixer into the server's state, and never re-applies persisted
+  audio processing. The first operator connection does, however many watchers
+  connected before it;
 - makes no other Strom writes and seeds no server-side state that would change what a later
   operator connection does. A persisted PiP layout or clip cue is reported but left for the
   next operator connect to restore;
@@ -53,9 +55,19 @@ connection:
   so relayed `CLIP_STATE` updates arrive only while an operator connection is open.
 
 Before any operator has connected, the snapshot's `AUDIO_STATE` mute values come from
-Strom's `chN_to_main` routing rather than the server's mute registry. When the first
-operator connection then resets the mixer, the new channel and main values are broadcast as
-`AUDIO_STATE`, so watchers that connected earlier follow the reset.
+Strom's `chN_to_main` routing rather than the server's mute registry.
+
+## Audio state after a restart or activation
+
+Strom keeps running through a restart of Open Live, so the first operator connection
+writes no fader or routing. It reads them from Strom (`chN_fader`, `main_fader`,
+`chN_to_main`, `main_mute`) and broadcasts them as `AUDIO_STATE`. A newly activated flow
+is built at full level, unmuted and routed to main. When the read fails, no `AUDIO_STATE`
+value is made up: the server tries again, at intervals growing from 1 s to 10 s, while an
+operator stays connected, and broadcasts the values once it has them.
+
+Audio follow (`AFV_STATE`) is held only in memory and is off after a restart. A channel it
+had taken off program then reads as muted until an operator opens it or turns follow on.
 
 Any other `mode` value is rejected: the server sends an `ERROR` and closes with code 1008,
 rather than treating the connection as an operator.
