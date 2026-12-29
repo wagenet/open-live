@@ -4,15 +4,17 @@ import { z } from 'zod';
 import { getDb, getSourcesDb, getGuestSessionsDb, getGuestInvitesDb } from '../db/index.js';
 import { recordingStateMessage } from '../lib/input-recording.js';
 import { updateProductionDoc } from '../routes/productions.js';
+import type { PlayerStateResponse } from '../lib/strom.js';
 import type { ProductionDoc, ClipState, SourceDoc, GuestSessionState } from '../db/types.js';
 import { getTally, setTally, subscribe, unsubscribe, broadcast, nextSeq, currentSeq, getOperatorSockets, getSockets, beginSnapshot, endSnapshot } from '../services/tally.service.js';
 import {
+  loadedClipState,
   cueClip, playClip, stopClip, pauseClip, seekClip,
   resolveClipSource, resolveCueSource, resolvePersistedCueSource, assertSlotNotPlaying, ClipSlotPlayingError, ClipCueSupersededError, dropWaitingCues, resolveClipTarget,
   ClipNotFoundError, ClipNotActivatedError, ClipNotCuedError, ClipMediaError,
 } from '../lib/clip-control.js';
 import { getClipStateEntry, getAllClipStates, setClipStateEntry, clearClipState } from '../services/clip-state.service.js';
-import { persistClipCue, clearPersistedClipCue } from '../services/clip-cue-store.js';
+import { markClipCuePlayed, persistClipCue, clearPersistedClipCue } from '../services/clip-cue-store.js';
 import { startClipRelay, stopClipRelay, reconcileClipRelay } from '../services/clip-relay.js';
 import { CONTRACT_VERSION, computeTallyContributions, isMixerInputOnProgram } from '../services/automation-contract.js';
 import { startMeterRelay, stopMeterRelay, reconcileMeterRelay } from '../services/meter-relay.js';
@@ -3741,6 +3743,7 @@ export async function handleMessage(
             const tracked = getClipStateEntry(productionId, mixerInput);
             if (!tracked || tracked.state === 'idle') throw new ClipNotCuedError();
             state = await playClip(strom, doc, mixerInput, tracked.clipId);
+            void markClipCuePlayed(productionId, mixerInput, tracked.clipId);
             // Begin (or restart) polling for end-of-media completion.
             startClipPoll(productionId, mixerInput, state.clipId ?? tracked.clipId);
             break;
@@ -3868,6 +3871,38 @@ function rejectWatchOnlyMessage(productionId: string, ws: WebSocket, raw: string
     sendNack(ws, productionId, cmdId, error);
   } else {
     ws.send(JSON.stringify({ type: 'ERROR', error }));
+  }
+}
+
+/** The clip restores in progress, by production and mixer input. */
+const clipRestores = new Map<string, Promise<void>>()
+
+/**
+ * Waits for another socket's restore of the slot, whose player reads `playing`
+ * between a load and the stop that parks it. Returns the call that ends the
+ * restore this socket then does.
+ */
+async function claimClipRestore(key: string): Promise<() => void> {
+  while (clipRestores.has(key)) await clipRestores.get(key)
+  let done!: () => void
+  clipRestores.set(key, new Promise<void>((resolve) => { done = resolve }))
+  return () => { clipRestores.delete(key); done() }
+}
+
+const PLAYER_READ_TRIES = 3
+const PLAYER_READ_RETRY_MS = 250
+/** Other sockets wait on this restore, and a player read has no time limit of its own. */
+const PLAYER_READ_TIMEOUT_MS = 5000
+
+/** The player's state, asked again after a failure: the connect has one chance to restore it. */
+async function readPlayer(strom: StromClient, flowId: string, blockId: string): Promise<PlayerStateResponse> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withinMs(strom.player.getState(flowId, blockId), PLAYER_READ_TIMEOUT_MS)
+    } catch (err) {
+      if (attempt >= PLAYER_READ_TRIES) throw err
+      await new Promise((resolve) => setTimeout(resolve, PLAYER_READ_RETRY_MS))
+    }
   }
 }
 
@@ -4369,8 +4404,10 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
       // For each clip source (a mixerInput present in clipPlayerBlockIds) send the
       // current CLIP_STATE alongside the TALLY / PIP_STATE / DSK_STATE / OVL_STATE
       // sync. Restore order for a cold registry (server restart / first connect):
-      //   1. a PERSISTED cue (ProductionDoc.clipCues, OQ3) — re-cue Strom to the
-      //      cue point and restore to `cued`, NEVER auto-playing;
+      //   1. a PERSISTED cue (ProductionDoc.clipCues, OQ3) — a player that still
+      //      holds a clip, as after a restart of this server, is reported as it
+      //      is and not written to. An empty one, on a new pipeline, is re-cued
+      //      to the cue point and restored to `cued`, NEVER auto-playing;
       //   2. otherwise Strom's live player.getState.
       // Then start the reactive clip-relay (OQ2) so subsequent transitions/
       // position are pushed, with the poll only as a reconciliation fallback.
@@ -4379,66 +4416,96 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
         const clipInputs = Object.keys(connectDoc.clipPlayerBlockIds);
         let clipStrom: StromClient | null = null;
         for (const mixerInput of clipInputs) {
-          const tracked = getClipStateEntry(id, mixerInput);
-          if (tracked) {
-            socket.send(JSON.stringify({ type: 'CLIP_STATE', ...tracked }));
-            continue;
-          }
-          // Cold registry: prefer restoring a persisted cue (OQ3) before falling
-          // back to Strom's live state. A restored cue is put back into `cued` at
-          // the cue point and MUST NOT auto-play. A watcher leaves the re-cue
-          // (a Strom write) to the next operator connect.
-          const persistedCue = connectDoc.clipCues?.[mixerInput];
-          // A command or a deactivation overtook the re-cue.
-          let overtaken = false;
-          if (persistedCue && !watchOnly) {
+          const endRestore = await claimClipRestore(`${id}/${mixerInput}`);
+          try {
+            const tracked = getClipStateEntry(id, mixerInput);
+            if (tracked) {
+              socket.send(JSON.stringify({ type: 'CLIP_STATE', ...tracked }));
+              continue;
+            }
+            // Cold registry: prefer restoring a persisted cue (OQ3) before falling
+            // back to Strom's live state. A restored cue is put back into `cued` at
+            // the cue point and MUST NOT auto-play. A watcher leaves this to the
+            // next operator connect.
+            const persistedCue = connectDoc.clipCues?.[mixerInput];
+            // A command or a deactivation overtook the re-cue.
+            let overtaken = false;
+            if (persistedCue && !watchOnly) {
+              // Whether the player is empty is known. A re-cue rewinds a loaded
+              // one, so an unanswered read leaves it for the next connect.
+              let playerRead = false;
+              try {
+                if (!clipStrom) clipStrom = await makeStromClient();
+                const { flowId, blockId } = resolveClipTarget(connectDoc, mixerInput);
+                const player = await readPlayer(clipStrom, flowId, blockId);
+                playerRead = true;
+                // Falls back to the assigned default if the cued source was deleted.
+                const source = await resolvePersistedCueSource(connectDoc, mixerInput, persistedCue.clipId, (sid) => getSourcesDb().get(sid) as Promise<SourceDoc>);
+                const loaded = await loadedClipState(mixerInput, player, persistedCue, source);
+                if (loaded) {
+                  // A command during the read has recorded something newer.
+                  const newer = getClipStateEntry(id, mixerInput);
+                  const state = newer ?? loaded;
+                  if (!newer) {
+                    setClipStateEntry(id, state);
+                    if (state.state === 'playing') startClipPoll(id, mixerInput, state.clipId);
+                    if (state.state === 'completed') await clearPersistedClipCue(id, mixerInput);
+                  }
+                  socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
+                  continue;
+                }
+                // State and persistence follow the loaded clip.
+                // Re-cue Strom (setPlaylist + goto) so the player is actually ready
+                // at the cue point, then seek to a non-zero cue position if any.
+                await cueClip(clipStrom, connectDoc, source, mixerInput, source._id, { restore: true });
+                if (persistedCue.positionMs && persistedCue.positionMs > 0) {
+                  await clipStrom.player.seek(connectDoc.stromFlowId!, resolveClipTarget(connectDoc, mixerInput).blockId, { position_ns: persistedCue.positionMs * 1e6 });
+                }
+                const state: ClipState = {
+                  mixerInput,
+                  state: 'cued',
+                  clipId: source._id,
+                  ...(persistedCue.positionMs !== undefined ? { positionMs: persistedCue.positionMs } : {}),
+                  ...(persistedCue.durationMs !== undefined ? { durationMs: persistedCue.durationMs } : {}),
+                };
+                setClipStateEntry(id, state);
+                // The new pipeline's player has not played it.
+                if (persistedCue.played) {
+                  const { played: _played, ...cue } = persistedCue;
+                  await persistClipCue(id, mixerInput, cue);
+                }
+                socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
+                continue;
+              } catch (err) {
+                console.warn(`[controller] clip cue restore error (${mixerInput}):`, String(err));
+                overtaken = err instanceof ClipCueSupersededError;
+                if (!playerRead) continue;
+                // Fall through to Strom live-state restore below.
+              }
+            }
+            // No persisted cue (or restore failed): restore from Strom's live state.
             try {
               if (!clipStrom) clipStrom = await makeStromClient();
-              // Re-cue the persisted source (falls back to the assigned default
-              // if it was deleted); state/persistence follow the loaded clip.
-              const source = await resolvePersistedCueSource(connectDoc, mixerInput, persistedCue.clipId, (sid) => getSourcesDb().get(sid) as Promise<SourceDoc>);
-              // Re-cue Strom (setPlaylist + goto) so the player is actually ready
-              // at the cue point, then seek to a non-zero cue position if any.
-              await cueClip(clipStrom, connectDoc, source, mixerInput, source._id, { restore: true });
-              if (persistedCue.positionMs && persistedCue.positionMs > 0) {
-                await clipStrom.player.seek(connectDoc.stromFlowId!, resolveClipTarget(connectDoc, mixerInput).blockId, { position_ns: persistedCue.positionMs * 1e6 });
-              }
+              const { flowId, blockId } = resolveClipTarget(connectDoc, mixerInput);
+              const player = await clipStrom.player.getState(flowId, blockId);
               const state: ClipState = {
                 mixerInput,
-                state: 'cued',
-                clipId: source._id,
-                ...(persistedCue.positionMs !== undefined ? { positionMs: persistedCue.positionMs } : {}),
-                ...(persistedCue.durationMs !== undefined ? { durationMs: persistedCue.durationMs } : {}),
+                state: player.state === 'playing' ? 'playing' : player.state === 'paused' ? 'paused' : 'stopped',
+                // Strom reports position/duration in nanoseconds; the contract is ms.
+                ...(player.position_ns !== undefined ? { positionMs: Math.round(player.position_ns / 1e6) } : {}),
+                ...(player.duration_ns !== undefined ? { durationMs: Math.round(player.duration_ns / 1e6) } : {}),
               };
-              setClipStateEntry(id, state);
-              socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
-              continue;
+              // Not cached for a watcher: a warm registry would skip the operator's cue restore.
+              // Nor over a command that overtook the re-cue.
+              if (!watchOnly && !overtaken) setClipStateEntry(id, state);
+              // REST commands do not broadcast, so send what one of them recorded.
+              const current = (overtaken && getClipStateEntry(id, mixerInput)) || state;
+              socket.send(JSON.stringify({ type: 'CLIP_STATE', ...current }));
             } catch (err) {
-              console.warn(`[controller] clip cue restore error (${mixerInput}):`, String(err));
-              overtaken = err instanceof ClipCueSupersededError;
-              // Fall through to Strom live-state restore below.
+              console.warn(`[controller] clip state connect sync error (${mixerInput}):`, String(err));
             }
-          }
-          // No persisted cue (or restore failed): restore from Strom's live state.
-          try {
-            if (!clipStrom) clipStrom = await makeStromClient();
-            const { flowId, blockId } = resolveClipTarget(connectDoc, mixerInput);
-            const player = await clipStrom.player.getState(flowId, blockId);
-            const state: ClipState = {
-              mixerInput,
-              state: player.state === 'playing' ? 'playing' : player.state === 'paused' ? 'paused' : 'stopped',
-              // Strom reports position/duration in nanoseconds; the contract is ms.
-              ...(player.position_ns !== undefined ? { positionMs: Math.round(player.position_ns / 1e6) } : {}),
-              ...(player.duration_ns !== undefined ? { durationMs: Math.round(player.duration_ns / 1e6) } : {}),
-            };
-            // Not cached for a watcher: a warm registry would skip the operator's cue restore.
-            // Nor over a command that overtook the re-cue.
-            if (!watchOnly && !overtaken) setClipStateEntry(id, state);
-            // REST commands do not broadcast, so send what one of them recorded.
-            const current = (overtaken && getClipStateEntry(id, mixerInput)) || state;
-            socket.send(JSON.stringify({ type: 'CLIP_STATE', ...current }));
-          } catch (err) {
-            console.warn(`[controller] clip state connect sync error (${mixerInput}):`, String(err));
+          } finally {
+            endRestore();
           }
         }
 

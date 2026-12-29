@@ -46,8 +46,17 @@ const updateProductionDoc = vi.fn(async (id: string, patch: Record<string, unkno
   const doc = productionDocs.get(id);
   if (doc) productionDocs.set(id, { ...doc, ...patch });
 });
+/** Run before a mutation reads the doc: a write by someone else that lands first. */
+let beforeMutate: (() => void) | null = null;
 vi.mock('../routes/productions.js', () => ({
   updateProductionDoc: (id: string, patch: Record<string, unknown>) => updateProductionDoc(id, patch),
+  mutateProductionDoc: async (id: string, mutate: (doc: Record<string, unknown>) => Record<string, unknown> | null) => {
+    beforeMutate?.();
+    beforeMutate = null;
+    const doc = productionDocs.get(id);
+    const next = doc ? mutate(doc) : null;
+    if (next) productionDocs.set(id, next);
+  },
 }));
 
 vi.mock('../lib/strom-token.js', () => ({
@@ -216,6 +225,7 @@ beforeEach(() => {
   broadcasts.length = 0;
   stromRequests.length = 0;
   playerState = { state: 'stopped' };
+  beforeMutate = null;
   clipUrlStatus = 200;
   s3Status = 200;
   redirectLocation = null;
@@ -433,6 +443,21 @@ describe('cue persistence (issue #307 / OQ3)', () => {
     expect(call).toBeDefined();
     const clipCues = (call![1] as { clipCues: Record<string, unknown> }).clipCues;
     expect(clipCues['video_in_0']).toMatchObject({ clipId: 'src-clip' });
+  });
+
+  it('CLIP_PLAY marks the cue as played, keeping a cue written for another slot meanwhile', async () => {
+    playerState = { state: 'paused', duration_ns: 12_000_000_000, position_ns: 0 };
+    await send({ type: 'CLIP_CUE', mixerInput: 'video_in_0' });
+    beforeMutate = () => {
+      const doc = productionDocs.get(PROD)!;
+      productionDocs.set(PROD, { ...doc, clipCues: { ...(doc['clipCues'] as object), video_in_1: { clipId: 'other' } } });
+    };
+    playerState = { state: 'playing', position_ns: 20_000_000, duration_ns: 12_000_000_000 };
+    await send({ type: 'CLIP_PLAY', mixerInput: 'video_in_0' });
+    await vi.waitFor(() => expect(productionDocs.get(PROD)!['clipCues']).toMatchObject({
+      video_in_0: { clipId: 'src-clip', played: true },
+      video_in_1: { clipId: 'other' },
+    }));
   });
 
   it('CLIP_STOP clears the persisted cue', async () => {

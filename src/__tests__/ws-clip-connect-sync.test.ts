@@ -60,6 +60,7 @@ vi.mock('../lib/strom-token.js', () => ({
 // Throwaway Strom (drives the cold-registry player.getState restore path)
 // ---------------------------------------------------------------------------
 let playerState: Record<string, unknown> = { state: 'stopped' };
+let playerStatus = 200;
 const stromWrites: string[] = [];
 const playlistBodies: string[] = [];
 const stromServer: Server = createServer((req, res) => {
@@ -68,7 +69,8 @@ const stromServer: Server = createServer((req, res) => {
   req.on('end', () => {
     if (req.method !== 'GET') stromWrites.push(`${req.method} ${req.url}`);
     if ((req.url ?? '').endsWith('/player/playlist')) playlistBodies.push(Buffer.concat(chunks).toString('utf8'));
-    res.writeHead(200, { 'content-type': 'application/json' });
+    const isState = (req.url ?? '').endsWith('/player/state');
+    res.writeHead(isState ? playerStatus : 200, { 'content-type': 'application/json' });
     if ((req.url ?? '').endsWith('/player/state')) res.end(JSON.stringify(playerState));
     else res.end(JSON.stringify({ success: true }));
   });
@@ -143,6 +145,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   clearClipStateForProduction(PROD);
   playerState = { state: 'stopped' };
+  playerStatus = 200;
   stromWrites.length = 0;
   playlistBodies.length = 0;
   productionDocs.clear();
@@ -354,5 +357,51 @@ describe('reconnect re-cue beside operator commands', () => {
       timeout.mockRestore();
       Object.assign(config, { clipPreflightTimeoutMs: was });
     }
+  });
+});
+
+describe('first operator connect with a persisted cue (server restart or new pipeline)', () => {
+  const cue = { video_in_0: { clipId: 'src-clip', positionMs: 2000, durationMs: 12_000 } };
+  const loaded = (state: string, positionMs: number) => ({
+    state,
+    position_ns: positionMs * 1e6,
+    duration_ns: 12_000_000_000,
+    current_file: CLIP_URL,
+    playlist: [CLIP_URL],
+  });
+  const clipState = async () =>
+    (await connectAndCollect(PROD)).find((m) => m.type === 'CLIP_STATE');
+
+  beforeEach(() => {
+    productionDocs.set(PROD, makeProductionDoc({ clipCues: cue }));
+  });
+
+  it.each([
+    ['playing', 8000, true, 'playing'],
+    ['paused', 8000, true, 'paused'],
+    ['paused', 2700, false, 'cued'],
+    ['stopped', 12_000, true, 'completed'],
+  ])('leaves a loaded player alone: %s at %i ms, played %s, reads as %s', async (state, positionMs, played, expected) => {
+    if (played) productionDocs.set(PROD, makeProductionDoc({ clipCues: { video_in_0: { ...cue.video_in_0, played } } }));
+    playerState = loaded(state, positionMs);
+    expect(await clipState()).toMatchObject({ state: expected, clipId: 'src-clip', positionMs });
+    expect(stromWrites.filter((w) => w.includes('/player/'))).toEqual([]);
+  });
+
+  it('cues an empty player, without playing it', async () => {
+    playerState = { state: 'stopped', duration_ns: 12_000_000_000, playlist: [] };
+    // The player reports a duration once the cue has loaded it.
+    expect(await clipState()).toMatchObject({ state: 'cued', clipId: 'src-clip', positionMs: 2000 });
+    expect(playlistBodies).toEqual([JSON.stringify({ files: [CLIP_URL] })]);
+    expect(stromWrites.some((w) => w.endsWith('/player/control') || w.endsWith('/player/seek'))).toBe(true);
+  });
+
+  it('writes nothing when the player cannot be read, and tries again on the next connect', async () => {
+    playerStatus = 500;
+    expect(await clipState()).toBeUndefined();
+    expect(stromWrites.filter((w) => w.includes('/player/'))).toEqual([]);
+    playerStatus = 200;
+    playerState = loaded('playing', 8000);
+    expect(await clipState()).toMatchObject({ state: 'playing' });
   });
 });
