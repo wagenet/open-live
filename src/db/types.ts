@@ -110,6 +110,8 @@ export interface ClipState {
 export interface PersistedClipCue {
   /** The cued clip source id. */
   clipId: string;
+  /** Set once the clip has been played since this cue; absent before. */
+  played?: boolean;
   /** Cue-point position in ms (defaults to 0 — start of media). */
   positionMs?: number;
   /** Media duration in ms, when known at cue time (for connect-time snapshot). */

@@ -73,8 +73,9 @@ an assignment and reported as `GRP_SEND_STATE`. A send closed because its channe
 off air cannot be read back: that assignment is forgotten, so opening the channel routes it
 straight to main.
 
-Audio follow (`AFV_STATE`) is held only in memory and is off after a restart. A channel it
-had taken off program then reads as muted until an operator opens it or turns follow on.
+Audio follow (`AFV_STATE`) is saved on the production document with the flow it was set on,
+and is kept across a restart while that flow runs. A new activation starts with it off. A
+followed channel that is on program and closed reads as muted.
 
 Any other `mode` value is rejected: the server sends an `ERROR` and closes with code 1008,
 rather than treating the connection as an operator.
@@ -294,8 +295,15 @@ The `CLIP_STATE` snapshot prefers the in-memory clip-state registry
 (`src/services/clip-state.service.ts`), which is authoritative for the states Strom
 cannot itself report (`cued`, `completed`, `error`). If the registry has no entry for
 an input (cold start after a server restart), the server restores it in this order:
-first a **persisted cue** (`ProductionDoc.clipCues`, issue #307 / OQ3) — re-cueing Strom
-to the cue point and surfacing `cued`, never `playing`; otherwise Strom's live
+first a **persisted cue** (`ProductionDoc.clipCues`, issue #307 / OQ3). A player that still
+holds the cued clip is not written to and is reported as it is: `playing`, `cued` when paused and not
+played since the cue, `paused` after it has been, or `completed`. An empty player, on a new activation, is re-cued
+to the cue point and reported as `cued`, never `playing`. So is one that is not playing and
+holds something else; a playing one is reported without a `clipId`. When the player cannot be
+read after three tries, no
+state is sent and the next connect tries again. One operator socket restores an input at a time and
+broadcasts the result, and others connecting meanwhile do not wait for it. A command for the slot
+during the restore takes precedence. With no persisted cue the state is Strom's live
 `player.getState` (mapping `playing`/`paused`/`stopped`).
 
 ## Clip / story playback

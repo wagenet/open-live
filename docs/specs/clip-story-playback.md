@@ -243,8 +243,9 @@ events (see Completion signalling, below).
 durationMs? }`), written on `CLIP_CUE` and cleared on `CLIP_STOP`/completion via
 `src/services/clip-cue-store.ts` (read-merge-write, 409-safe, mirroring the `pipConfigs`
 persistence pattern). A cued clip therefore **survives deactivate/reactivate and server
-restart**: on the next controller connect a cold registry re-cues Strom to the cue point and
-restores the clip to `cued`, and it **never auto-plays on restore**. `clearClipStateForProduction`
+restart**: on the next controller connect a cold registry re-cues an empty player to the cue
+point and restores the clip to `cued`, and it **never auto-plays on restore**. A player that
+still holds a clip, as after a server restart, is reported as it is and not written to. `clearClipStateForProduction`
 (deactivate) deliberately clears only the in-memory registry + poll timers, never `clipCues`.
 
 ### Migration
@@ -334,7 +335,7 @@ shipped code under #307.
    reactively; `CLIP_STATE_POLL_MS` polling is retained only as a reconciliation fallback. See
    **Completion signalling** above. (Implemented in #307 — the original #278 shipped poll-only.)
 3. **OQ3 — Cue persistence → a cued clip survives.** A cued clip survives deactivate/reactivate
-   and server restart, restored to `cued` at the cue point, never auto-playing on restore — same
+   and server restart, never auto-playing on restore (see **Data Model**) — same
    persistence rule as PiP layout and tally. Persisted on `ProductionDoc.clipCues` via
    `clip-cue-store.ts`. See **Data Model** above. (Implemented in #307 — the original #278 was
    in-memory and wiped the cue on deactivate.)

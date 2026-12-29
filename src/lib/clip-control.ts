@@ -32,7 +32,7 @@
 
 import { createHash, createHmac } from 'crypto';
 import type { StromClient, PlayerStateResponse } from './strom.js';
-import type { ClipReference, ClipState, ProductionDoc, SourceDoc } from '../db/types.js';
+import type { ClipReference, ClipState, PersistedClipCue, ProductionDoc, SourceDoc } from '../db/types.js';
 import { deserializeClipReference } from './clip-reference.js';
 import { type MinioTarget } from './recording-uploader.js';
 import { resolveStorageTarget, StorageConnectionKindError, StorageConnectionNotFoundError } from './storage-connection.js';
@@ -242,7 +242,7 @@ export function dropWaitingCues(productionId: string): void {
  * Returns a check that, since this call, no operator command has reached the
  * slot and the production has not been deactivated or activated.
  */
-function watchSlot(productionId: string, flowId: string, blockId: string): () => boolean {
+export function watchSlot(productionId: string, flowId: string, blockId: string): () => boolean {
   const key = `${flowId}/${blockId}`;
   const seen = slotCommands.get(key);
   const cleared = clearedProductions.get(productionId);
@@ -406,6 +406,37 @@ export function mapPlayerState(
     ...(player.position_ns !== undefined ? { positionMs: Math.round(player.position_ns / NS_PER_MS) } : {}),
     ...(player.duration_ns !== undefined ? { durationMs: Math.round(player.duration_ns / NS_PER_MS) } : {}),
   };
+}
+
+/** Whether `file`, as a player reports it, is this clip source. A presigned S3 URL is signed anew each time. */
+async function isClipFile(file: string | undefined, source: SourceDoc): Promise<boolean> {
+  if (!file) return false;
+  const expected = await resolveClipFile(source);
+  if (deserializeClipReference(source.address).type !== 's3') return file === expected;
+  return file.split('?')[0] === expected.split('?')[0];
+}
+
+/**
+ * What the player is doing with the persisted cue of `source`, or null when it
+ * should be cued: it is empty, as on a new pipeline, or it is not playing and
+ * holds another file or one that never loaded. A player of another file that is
+ * playing is reported without a clip id. A cued file that reads `stopped` has
+ * played to its end. Paused, it is `cued` until it has been played: its position
+ * does not tell, as a parked player reads past zero.
+ */
+export async function loadedClipState(
+  mixerInput: string,
+  player: PlayerStateResponse,
+  cue: PersistedClipCue,
+  source: SourceDoc,
+): Promise<ClipState | null> {
+  const playing = player.state === 'playing';
+  if (!(await isClipFile(player.current_file, source)) || !(player.duration_ns || playing)) {
+    return playing ? mapPlayerState(mixerInput, player) : null;
+  }
+  const state = mapPlayerState(mixerInput, player, { clipId: source._id });
+  if (state.state === 'stopped') return { ...state, state: 'completed' };
+  return state.state === 'paused' && !cue.played ? { ...state, state: 'cued' } : state;
 }
 
 /**
