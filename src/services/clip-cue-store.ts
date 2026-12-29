@@ -14,7 +14,7 @@
  */
 
 import { getDb } from '../db/index.js';
-import { updateProductionDoc } from '../routes/productions.js';
+import { mutateProductionDoc, updateProductionDoc } from '../routes/productions.js';
 import type { PersistedClipCue } from '../db/types.js';
 
 /** Persist (read-merge-write) a single mixerInput's cue point. */
@@ -25,6 +25,23 @@ export async function persistClipCue(productionId: string, mixerInput: string, c
     await updateProductionDoc(productionId, { clipCues });
   } catch (err) {
     console.warn(`[clip-cue-store] persist cue error (${mixerInput}):`, String(err));
+  }
+}
+
+/**
+ * Record that the cued clip has been played. Nothing is written when the slot's
+ * cue is gone or names another clip. It runs unawaited beside later commands, so
+ * it changes the freshly read doc.
+ */
+export async function markClipCuePlayed(productionId: string, mixerInput: string, clipId: string | undefined): Promise<void> {
+  try {
+    await mutateProductionDoc(productionId, (doc) => {
+      const cue = doc.clipCues?.[mixerInput];
+      if (!cue || cue.played || cue.clipId !== clipId) return null;
+      return { ...doc, clipCues: { ...doc.clipCues, [mixerInput]: { ...cue, played: true } } };
+    });
+  } catch (err) {
+    console.warn(`[clip-cue-store] mark played error (${mixerInput}):`, String(err));
   }
 }
 
