@@ -7,12 +7,13 @@ import { updateProductionDoc } from '../routes/productions.js';
 import type { ProductionDoc, ClipState, SourceDoc, GuestSessionState } from '../db/types.js';
 import { getTally, setTally, subscribe, unsubscribe, broadcast, nextSeq, currentSeq, getOperatorSockets, getSockets, beginSnapshot, endSnapshot } from '../services/tally.service.js';
 import {
+  loadedClipState,
   cueClip, playClip, stopClip, pauseClip, seekClip,
   resolveClipSource, resolveCueSource, resolvePersistedCueSource, assertSlotNotPlaying, ClipSlotPlayingError, ClipCueSupersededError, dropWaitingCues, resolveClipTarget,
   ClipNotFoundError, ClipNotActivatedError, ClipNotCuedError, ClipMediaError,
 } from '../lib/clip-control.js';
 import { getClipStateEntry, getAllClipStates, setClipStateEntry, clearClipState } from '../services/clip-state.service.js';
-import { persistClipCue, clearPersistedClipCue } from '../services/clip-cue-store.js';
+import { markClipCuePlayed, persistClipCue, clearPersistedClipCue } from '../services/clip-cue-store.js';
 import { startClipRelay, stopClipRelay, reconcileClipRelay } from '../services/clip-relay.js';
 import { CONTRACT_VERSION, computeTallyContributions, isMixerInputOnProgram } from '../services/automation-contract.js';
 import { startMeterRelay, stopMeterRelay, reconcileMeterRelay } from '../services/meter-relay.js';
@@ -3721,6 +3722,7 @@ export async function handleMessage(
             const tracked = getClipStateEntry(productionId, mixerInput);
             if (!tracked || tracked.state === 'idle') throw new ClipNotCuedError();
             state = await playClip(strom, doc, mixerInput, tracked.clipId);
+            void markClipCuePlayed(productionId, mixerInput, tracked.clipId);
             // Begin (or restart) polling for end-of-media completion.
             startClipPoll(productionId, mixerInput, state.clipId ?? tracked.clipId);
             break;
@@ -4349,8 +4351,10 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
       // For each clip source (a mixerInput present in clipPlayerBlockIds) send the
       // current CLIP_STATE alongside the TALLY / PIP_STATE / DSK_STATE / OVL_STATE
       // sync. Restore order for a cold registry (server restart / first connect):
-      //   1. a PERSISTED cue (ProductionDoc.clipCues, OQ3) — re-cue Strom to the
-      //      cue point and restore to `cued`, NEVER auto-playing;
+      //   1. a PERSISTED cue (ProductionDoc.clipCues, OQ3) — a player that still
+      //      holds a clip, as after a restart of this server, is reported as it
+      //      is and not written to. An empty one, on a new pipeline, is re-cued
+      //      to the cue point and restored to `cued`, NEVER auto-playing;
       //   2. otherwise Strom's live player.getState.
       // Then start the reactive clip-relay (OQ2) so subsequent transitions/
       // position are pushed, with the poll only as a reconciliation fallback.
@@ -4366,14 +4370,33 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
           }
           // Cold registry: prefer restoring a persisted cue (OQ3) before falling
           // back to Strom's live state. A restored cue is put back into `cued` at
-          // the cue point and MUST NOT auto-play. A watcher leaves the re-cue
-          // (a Strom write) to the next operator connect.
+          // the cue point and MUST NOT auto-play. A watcher leaves this to the
+          // next operator connect.
           const persistedCue = connectDoc.clipCues?.[mixerInput];
           // A command or a deactivation overtook the re-cue.
           let overtaken = false;
           if (persistedCue && !watchOnly) {
+            // Whether the player is empty is known. A re-cue rewinds a loaded
+            // one, so an unanswered read leaves it for the next connect.
+            let playerRead = false;
             try {
               if (!clipStrom) clipStrom = await makeStromClient();
+              const { flowId, blockId } = resolveClipTarget(connectDoc, mixerInput);
+              const player = await clipStrom.player.getState(flowId, blockId);
+              playerRead = true;
+              const loaded = loadedClipState(mixerInput, player, persistedCue);
+              if (loaded) {
+                // A command during the read has recorded something newer.
+                const newer = getClipStateEntry(id, mixerInput);
+                const state = newer ?? loaded;
+                if (!newer) {
+                  setClipStateEntry(id, state);
+                  if (state.state === 'playing') startClipPoll(id, mixerInput, persistedCue.clipId);
+                  if (state.state === 'completed') await clearPersistedClipCue(id, mixerInput);
+                }
+                socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
+                continue;
+              }
               // Re-cue the persisted source (falls back to the assigned default
               // if it was deleted); state/persistence follow the loaded clip.
               const source = await resolvePersistedCueSource(connectDoc, mixerInput, persistedCue.clipId, (sid) => getSourcesDb().get(sid) as Promise<SourceDoc>);
@@ -4391,11 +4414,17 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
                 ...(persistedCue.durationMs !== undefined ? { durationMs: persistedCue.durationMs } : {}),
               };
               setClipStateEntry(id, state);
+              // The new pipeline's player has not played it.
+              if (persistedCue.played) {
+                const { played: _played, ...cue } = persistedCue;
+                await persistClipCue(id, mixerInput, cue);
+              }
               socket.send(JSON.stringify({ type: 'CLIP_STATE', ...state }));
               continue;
             } catch (err) {
               console.warn(`[controller] clip cue restore error (${mixerInput}):`, String(err));
               overtaken = err instanceof ClipCueSupersededError;
+              if (!playerRead) continue;
               // Fall through to Strom live-state restore below.
             }
           }

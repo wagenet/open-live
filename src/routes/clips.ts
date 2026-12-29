@@ -36,7 +36,7 @@ import {
   ClipMediaError,
 } from '../lib/clip-control.js';
 import { setClipStateEntry, getClipStateEntry } from '../services/clip-state.service.js';
-import { persistClipCue, clearPersistedClipCue } from '../services/clip-cue-store.js';
+import { persistClipCue, clearPersistedClipCue, markClipCuePlayed } from '../services/clip-cue-store.js';
 import { startClipPoll, stopClipPoll } from '../ws/controller.js';
 
 // mixerInput path param — same shape as the WS mixerInputSchema.
@@ -142,6 +142,7 @@ const clipsRoutes: FastifyPluginAsync = async (fastify) => {
         const strom = await makeStromClient();
         const state = await playClip(strom, doc, mixerInput, source._id);
         setClipStateEntry(doc._id, state);
+        void markClipCuePlayed(doc._id, mixerInput, tracked.clipId);
         // Start the completion/stall-watchdog poll (issue #351) — mirrors the
         // WS CLIP_PLAY handler. Without this, a clip played over the REST
         // surface never converged to `completed` on end-of-media (relay push

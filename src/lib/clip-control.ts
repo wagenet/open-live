@@ -32,7 +32,7 @@
 
 import { createHash, createHmac } from 'crypto';
 import type { StromClient, PlayerStateResponse } from './strom.js';
-import type { ClipReference, ClipState, ProductionDoc, SourceDoc } from '../db/types.js';
+import type { ClipReference, ClipState, PersistedClipCue, ProductionDoc, SourceDoc } from '../db/types.js';
 import { deserializeClipReference } from './clip-reference.js';
 import { type MinioTarget } from './recording-uploader.js';
 import { resolveStorageTarget, StorageConnectionKindError, StorageConnectionNotFoundError } from './storage-connection.js';
@@ -406,6 +406,23 @@ export function mapPlayerState(
     ...(player.position_ns !== undefined ? { positionMs: Math.round(player.position_ns / NS_PER_MS) } : {}),
     ...(player.duration_ns !== undefined ? { durationMs: Math.round(player.duration_ns / NS_PER_MS) } : {}),
   };
+}
+
+/**
+ * What a player that holds a clip is doing with its persisted cue, or null for
+ * an empty one, which only a new pipeline's player is. A player with a clip that
+ * reads `stopped` has played to its end. Paused, it is `cued` until the clip has
+ * been played: its position does not tell, as a parked player reads past zero.
+ */
+export function loadedClipState(
+  mixerInput: string,
+  player: PlayerStateResponse,
+  cue: PersistedClipCue,
+): ClipState | null {
+  if (!player.current_file && !player.playlist?.length) return null;
+  const state = mapPlayerState(mixerInput, player, { clipId: cue.clipId });
+  if (state.state === 'stopped') return { ...state, state: 'completed' };
+  return state.state === 'paused' && !cue.played ? { ...state, state: 'cued' } : state;
 }
 
 /**
