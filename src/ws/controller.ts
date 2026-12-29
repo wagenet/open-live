@@ -897,11 +897,39 @@ let muteWriteCounter = 0
 /** Newest mute write per key, kept while a read-back is out so a stale answer is recognised. */
 const latestMuteWrite = new Map<string, number>()
 
-/** Strom's mute state for a mixer element from a block-properties reply, if present. */
+/**
+ * Strom's mute state for a mixer element from a block-properties reply, if
+ * present. A channel is muted when it reaches MAIN neither directly nor
+ * through a group (see `stromChannelRouted`), since a channel in a group has
+ * `ch{N}_to_main` closed while it is live (#733).
+ */
 function stromMuteState(elementId: string, props: Record<string, unknown>): boolean | undefined {
   if (elementId === 'main') return typeof props['main_mute'] === 'boolean' ? props['main_mute'] : undefined
-  const toMain = props[`${elementId}_to_main`]
-  return typeof toMain === 'boolean' ? !toMain : undefined
+  const chMatch = /^ch(\d+)$/.exec(elementId)
+  if (!chMatch) return undefined
+  const routed = stromChannelRouted(parseInt(chMatch[1], 10), props)
+  return routed === undefined ? undefined : !routed
+}
+
+/**
+ * Whether a 1-based channel reaches the program in a Strom block-properties
+ * map: `ch{N}_to_main` or any `ch{N}_to_grp{G}` send is open (every group feeds
+ * MAIN). Undefined when the map carries none of the channel's routing keys.
+ * Every group send present counts, not only the assigned ones: an open send
+ * carries the channel to MAIN whatever the assignment cache says, and a
+ * watcher-only connect has no cache to consult.
+ */
+function stromChannelRouted(chNum: number, props: Record<string, unknown>): boolean | undefined {
+  let seen = false
+  const prefix = `ch${chNum}_to_grp`
+  for (const [key, value] of Object.entries(props)) {
+    if (typeof value !== 'boolean') continue
+    if (key === `ch${chNum}_to_main` || (key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)))) {
+      if (value) return true
+      seen = true
+    }
+  }
+  return seen ? false : undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1043,101 @@ const auxMasterByProduction = new Map<string, Map<number, { volume: number; mute
  * Populated by GRP_SEND_SET messages so the G1/G2 button state survives reconnects.
  */
 const grpSendByProduction = new Map<string, Map<string, { level: number; enabled: boolean }>>()
+
+/**
+ * The 1-based group buses each running mixer was built with, recorded when the
+ * mixer is read. No entry means it has not been read.
+ */
+const groupBusesByProduction = new Map<string, Set<number>>()
+
+/** Strom reports a `ch{N}_to_grp{G}` for every group bus the mixer has, and none for others. */
+function mixerGroupBuses(properties: Record<string, unknown>): Set<number> {
+  const buses = new Set<number>()
+  for (const key of Object.keys(properties)) {
+    const m = /^ch\d+_to_grp(\d+)$/.exec(key)
+    if (m) buses.add(parseInt(m[1]!, 10))
+  }
+  return buses
+}
+
+/** Whether the mixer has group bus `grpBus`, asking Strom if it has not been read. */
+async function hasGroupBus(productionId: string, flowId: string, audioBlockId: string, chIdx: number, grpBus: number): Promise<boolean> {
+  const known = groupBusesByProduction.get(productionId)
+  if (known) return known.has(grpBus)
+  const strom = await makeStromClient()
+  const { properties } = await strom.flows.getBlockProperties(flowId, audioBlockId)
+  // Strom answers with no properties while the flow is not running.
+  if (properties?.[`ch${chIdx + 1}_to_main`] === undefined) throw new Error(`Strom returned no routing for ch${chIdx + 1}`)
+  return mixerGroupBuses(properties).has(grpBus)
+}
+
+/** Forgets an assignment to a group bus the mixer lacks and turns it off in every client. */
+function dropGroupSend(productionId: string, elementId: string, grpBus: number, level: number): void {
+  grpSendByProduction.get(productionId)?.delete(`${elementId}_grp${grpBus}`)
+  broadcast(productionId, { type: 'GRP_SEND_STATE', elementId, grpBus, level, enabled: false })
+}
+
+/**
+ * The 1-based group buses the operator has assigned channel `elementId` (e.g.
+ * "ch1") to, from the GRP send cache.
+ */
+function assignedGroups(productionId: string, elementId: string): number[] {
+  const groups: number[] = []
+  for (const [key, { enabled }] of grpSendByProduction.get(productionId) ?? []) {
+    const m = /^(ch\d+)_grp(\d+)$/.exec(key)
+    if (m && m[1] === elementId && enabled) groups.push(parseInt(m[2], 10))
+  }
+  return groups.sort((a, b) => a - b)
+}
+
+/**
+ * The program routing of a 1-based channel that is `routed` (not muted, or on
+ * PGM when AFV owns it). Every group bus feeds MAIN, so (#733):
+ *   - in no group: `ch{N}_to_main = routed`, as before;
+ *   - in one or more groups: `ch{N}_to_main = false` and each assigned
+ *     `ch{N}_to_grp{G} = routed`, so the channel reaches the program only
+ *     through its groups (group off / group fader act on it).
+ * A muted or off-air channel closes every path (#730). Groups the channel is
+ * not assigned to are already closed and are left out. Write the whole map in
+ * ONE update, so moving a channel into or out of a group never leaves a gap or
+ * a double path that can be heard. `routed` (not `ch{N}_to_main`) is what the
+ * guest-return mirror takes.
+ */
+function channelRoutingProps(productionId: string, chNum: number, routed: boolean): Record<string, boolean> {
+  const groups = assignedGroups(productionId, `ch${chNum}`)
+  const props: Record<string, boolean> = { [`ch${chNum}_to_main`]: routed && groups.length === 0 }
+  for (const grp of groups) props[`ch${chNum}_to_grp${grp}`] = routed
+  return props
+}
+
+/**
+ * Whether a 0-based channel is currently routed to program: on PGM when AFV
+ * owns the channel, otherwise not manually muted. Gates group sends (#730).
+ */
+async function isChannelRouted(productionId: string, doc: ProductionDoc, audioBlockId: string, chIdx: number): Promise<boolean> {
+  const afvSet = afvChannelsByProduction.get(productionId)
+  let askStrom = false
+  if (afvSet && afvSet.size > 0) {
+    const channel = (await loadAudioChannels(doc.sources)).find((c) => c.channel === chIdx)
+    if (channel && afvSet.has(channel.assignment.mixerInput)) {
+      const { pgm } = getTally(productionId)
+      // Audio follow opens every AFV channel while a PiP is on program.
+      if (pgm !== null) return pgm === channel.assignment.mixerInput
+      if (pgmPipByProduction.get(productionId) != null) return true
+      // With nothing on program, audio follow may have left the channel open
+      // (a TAKE from an empty preview) or closed (AFV_SET).
+      askStrom = true
+    }
+  }
+  const muted = mutedElementsByProduction.get(productionId)
+  if (muted && !askStrom) return !muted.has(`ch${chIdx + 1}`)
+  // Otherwise, or while the mixer has not been read, only Strom knows.
+  const strom = await makeStromClient()
+  const { properties } = await strom.flows.getBlockProperties(doc.stromFlowId!, audioBlockId)
+  const routed = stromChannelRouted(chIdx + 1, properties ?? {})
+  if (routed === undefined) throw new Error(`Strom returned no routing for ch${chIdx + 1}`)
+  return routed
+}
 
 /**
  * Per-production GRP master state cache.
@@ -1145,6 +1268,8 @@ export function isInputOnProgram(productionId: string, mixerInput: string): bool
 function forgetMixerState(productionId: string): void {
   mutedElementsByProduction.delete(productionId)
   channelLevelsByProduction.delete(productionId)
+  grpSendByProduction.delete(productionId)
+  groupBusesByProduction.delete(productionId)
   audioReads.delete(productionId)
   clearTimeout(audioReadRetries.get(productionId))
   audioReadRetries.delete(productionId)
@@ -1168,7 +1293,6 @@ export function clearAudioState(productionId: string): void {
   }
   auxSendByProduction.delete(productionId)
   auxMasterByProduction.delete(productionId)
-  grpSendByProduction.delete(productionId)
   grpMasterByProduction.delete(productionId)
   monitorByProduction.delete(productionId)
   pgmPipByProduction.delete(productionId)
@@ -1200,7 +1324,8 @@ function broadcastAudioState(productionId: string, numChannels: number, muted: S
  * Fills the audio registries of a production this server holds none for, from
  * what Strom holds, and tells every connected socket. Strom keeps running
  * through a restart of this server, so no level or routing is written: a new
- * flow is already built at full level, unmuted and routed to main. Persisted
+ * flow is already built at full level, unmuted and routed to main. Open group
+ * sends are taken as the operator's assignments. Persisted
  * audio processing is re-applied once the read succeeds (issue #527).
  *
  * Callers share one read. A failed one leaves the registries empty and is tried
@@ -1254,12 +1379,32 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
         if (!followed.has(`ch${i}`) && stromMuteState(`ch${i}`, properties)) muted.add(`ch${i}`);
       }
       keepLevel('main');
+      // An open group send is the only record of an assignment made before a
+      // restart. A cached entry is the operator's and newer than the read.
+      const sends = grpSendByProduction.get(productionId) ?? new Map<string, { level: number; enabled: boolean }>();
+      const readBack: { elementId: string; grpBus: number }[] = [];
+      for (const [key, value] of Object.entries(properties)) {
+        const m = /^(ch\d+)_to_grp(\d+)$/.exec(key);
+        if (!m || value !== true || sends.has(`${m[1]}_grp${m[2]}`)) continue;
+        sends.set(`${m[1]}_grp${m[2]}`, { level: 1, enabled: true });
+        readBack.push({ elementId: m[1]!, grpBus: Number(m[2]) });
+      }
+      grpSendByProduction.set(productionId, sends);
+      groupBusesByProduction.set(productionId, mixerGroupBuses(properties));
       numAudioChannelsByProduction.set(productionId, numChannels);
       channelLevelsByProduction.set(productionId, levels);
       mutedElementsByProduction.set(productionId, muted);
       activeFlowIdByProduction.set(productionId, flowId);
       if (!afvChannelsByProduction.has(productionId)) afvChannelsByProduction.set(productionId, new Set());
       broadcastAudioState(productionId, numChannels, muted, stromMuteState('main', properties));
+      for (const send of readBack) broadcast(productionId, { type: 'GRP_SEND_STATE', ...send, level: 1, enabled: true });
+      // Assignments made before the read to a bus this mixer turns out to lack.
+      for (const [key, { level }] of sends) {
+        const m = /^(ch\d+)_grp(\d+)$/.exec(key);
+        if (m && !groupBusesByProduction.get(productionId)!.has(Number(m[2]))) {
+          dropGroupSend(productionId, m[1]!, Number(m[2]), level);
+        }
+      }
 
       // Live keys only; the construction-time ch{N}_hpf_enabled is applied by
       // the flow generator at build and would be refused on a running pipeline.
@@ -1362,9 +1507,10 @@ export async function reinitConnectedControllers(productionId: string): Promise<
       // Read ONCE: if a fresh connect raced ahead and read the new flow, leave
       // its state alone.
       if (hasOperator && !mutedElementsByProduction.has(productionId)) {
-        await adoptAudioState(productionId);
-        // Group sends are not read back; a socket that stayed open drops the old flow's.
+        // A socket that stayed open drops the old flow's group sends; the read
+        // then reports any the new flow holds.
         broadcast(productionId, { type: 'GRP_STATE_RESET' });
+        await adoptAudioState(productionId);
       }
 
       // Restart the meter relay against the NEW flow. Deactivate force-stopped
@@ -1672,9 +1818,13 @@ async function applyAudioFollow(
     if (!afvChannels.has(assignment.mixerInput)) continue;
 
     const routed = newPgmMixerInput === null || assignment.mixerInput === newPgmMixerInput;
-    const key = `ch${channel + 1}_to_main`;
-    properties[key] = routed;
-    ramp_ms_overrides[key] = routed ? rampUpMs : rampDownMs;
+    // Main, or the assigned groups, follow the cut with the same ramp on every
+    // key (#730, #733).
+    for (const [key, value] of Object.entries(channelRoutingProps(productionId, channel + 1, routed))) {
+      properties[key] = value;
+      ramp_ms_overrides[key] = routed ? rampUpMs : rampDownMs;
+    }
+    // The return mirror takes `routed`, not the channel's (possibly grouped) to_main.
     toMainChanges.set(channel, routed);
   }
   // Mirror the AFV routing into every guest return in the same update so a return
@@ -1689,16 +1839,17 @@ async function applyAudioFollow(
       .catch((err) => { console.warn('[controller] audio follow error:', String(err)); return null; })
       .finally(() => noteRoutingWrite(productionId));
     // Tell clients what actually reached Strom, in the same AUDIO_STATE mute shape
-    // as AFV_SET / manual mute (mute = !chN_to_main), instead of leaving them to
-    // infer the mix from AFV_STATE + TALLY (#452). Skipped when the write failed;
-    // a channel Strom refused is reported at the value it kept (as in #396), and
-    // omitted if Strom gave no value back for it.
+    // as AFV_SET / manual mute (mute = reaches MAIN neither directly nor through
+    // a group, #733), instead of leaving them to infer the mix from AFV_STATE +
+    // TALLY (#452). Skipped when the write failed; a channel Strom refused is
+    // reported at the value it kept (as in #396), and omitted if Strom gave no
+    // value back for it.
     if (result) {
       for (const [channel, routed] of toMainChanges) {
-        const key = `ch${channel + 1}_to_main`;
-        const reported = result.properties?.[key];
-        const rejected = Object.prototype.hasOwnProperty.call(result.rejected ?? {}, key);
-        const actual = typeof reported === 'boolean' ? reported : rejected ? null : routed;
+        const routingKeys = Object.keys(channelRoutingProps(productionId, channel + 1, routed));
+        const reported = stromChannelRouted(channel + 1, result.properties ?? {});
+        const rejected = routingKeys.some((key) => Object.prototype.hasOwnProperty.call(result.rejected ?? {}, key));
+        const actual = reported !== undefined ? reported : rejected ? null : routed;
         if (actual === null) continue;
         broadcast(productionId, { type: 'AUDIO_STATE', elementId: `ch${channel + 1}`, property: 'mute', value: !actual });
       }
@@ -2694,6 +2845,8 @@ export async function handleMessage(
         } else {
           let props: Record<string, unknown>;
           let primaryKey: string;
+          let routingKeys: string[] = [];
+          let grouped = false;
           if (msg.elementId === 'main') {
             primaryKey = 'main_mute';
             props = { main_mute: msg.value };
@@ -2704,12 +2857,18 @@ export async function handleMessage(
               break;
             }
             const ch = parseInt(chMatch[1], 10);
-            // to_main = !mute (true=ON routing, false=OFF routing)
+            // routed = !mute. A channel in no group opens/closes ch{N}_to_main; a
+            // channel in groups opens/closes only its assigned group sends and
+            // keeps to_main closed (#730, #733). One update for all of them.
             primaryKey = `ch${ch}_to_main`;
-            props = { [primaryKey]: !msg.value };
+            const routingProps = channelRoutingProps(productionId, ch, !msg.value);
+            routingKeys = Object.keys(routingProps);
+            grouped = routingKeys.length > 1;
+            props = { ...routingProps };
             // Mirror the routing change into every guest return in the SAME update
             // (spec §"Mirror `to_main` into return sends") so a return never keeps
             // a channel the crew just muted. ch is 1-based here; returns are 0-based.
+            // The mirror takes `routed`, not the (possibly grouped) to_main.
             Object.assign(props, mirrorToMainForPersistedReturns(
               (doc.returnBuses ?? []) as PersistedReturnBus[],
               new Map([[ch - 1, !msg.value]]),
@@ -2749,7 +2908,7 @@ export async function handleMessage(
             applied = true;
           } catch (err) {
             console.warn('[controller] Strom audio update error:', err);
-            if (err instanceof StromPropertiesRejectedError && !(primaryKey in err.rejected)) {
+            if (err instanceof StromPropertiesRejectedError && ![primaryKey, ...routingKeys].some((key) => key in err.rejected)) {
               // Program routing went through and only return-mirror sends were
               // refused: the change took effect on program, but not in a return.
               writes.settled = requested;
@@ -2805,6 +2964,17 @@ export async function handleMessage(
           else currentMutedSet?.delete(elementId);
           const failed = refused || (failure !== undefined && state !== requested);
           if (failed && !refused) replyError(failure);
+          // Strom kept the channel's program routing at the other state: put all
+          // of its routing back in line with that state, so a channel shown muted
+          // is never heard through a group (#730, #733). Best effort; the error is
+          // already reported.
+          if (grouped && state !== requested) {
+            const resync = channelRoutingProps(productionId, parseInt(elementId.slice(2), 10), !state);
+            if (Object.keys(resync).length > 0) {
+              await strom.flows.updateBlockProperties(flowId, blockId, { properties: resync })
+                .catch((err) => console.warn('[controller] group send resync error:', err));
+            }
+          }
           const frame = { type: 'AUDIO_STATE', elementId, property: 'mute', value: state };
           // A failure without overlapping writes changed nothing for other
           // clients; only the sender flipped its toggle optimistically. After
@@ -2934,7 +3104,8 @@ export async function handleMessage(
               const elementId = `ch${chIdx + 1}`;
               mutedElementsByProduction.get(productionId)?.delete(elementId);
               broadcast(productionId, { type: 'AUDIO_STATE', elementId, property: 'mute', value: false });
-              properties[`ch${chIdx + 1}_to_main`] = isOnPgm;
+              // Main, or the assigned groups, follow PGM (#730, #733).
+              Object.assign(properties, channelRoutingProps(productionId, chIdx + 1, isOnPgm));
             }
             const strom = await makeStromClient();
             noteRoutingWrite(productionId);
@@ -3112,7 +3283,28 @@ export async function handleMessage(
       // elementId is API channel ID e.g. 'ch1' (1-indexed) → chIdx=0.
       // grpBus is 1-indexed (GRP 1 → grpIdx=0).
       // Strom receives enabled ? level : 0. Fader position always broadcast for multi-client sync.
+      // Strom gets `enabled && routed` (#730): assigning a muted or off-air channel
+      // must not put it in the program through the group. The operator's assignment
+      // is still cached and broadcast as sent, so Studio keeps showing it, and the
+      // send opens when the channel is unmuted or AFV takes it on air.
+      // A channel in a group reaches MAIN only through it (#733), so the write also
+      // carries ch{N}_to_main and the channel's other group sends, all computed
+      // from the cache when the timer fires: assigning moves the channel from the
+      // direct path to the group in ONE update, unassigning moves it back.
+      // A group the mixer lacks must never be assigned: the channel would leave
+      // the direct path and reach nothing.
+      const rejectMissingGroup = () => {
+        dropGroupSend(productionId, msg.elementId, msg.grpBus, msg.level);
+        if (!msg.enabled) return;
+        const errText = `Audio: this show has no group ${msg.grpBus}`;
+        if (cmdId) sendNack(ws, productionId, cmdId, errText);
+        else ws.send(JSON.stringify({ type: 'ERROR', error: errText }));
+      };
       const chMatch = /^ch(\d+)$/.exec(msg.elementId);
+      if (chMatch && groupBusesByProduction.get(productionId)?.has(msg.grpBus) === false) {
+        rejectMissingGroup();
+        break;
+      }
       if (chMatch && doc.stromFlowId && ctx.audioBlockId) {
         const chIdx = parseInt(chMatch[1], 10) - 1;
         const flowId = doc.stromFlowId;
@@ -3123,10 +3315,21 @@ export async function handleMessage(
         pendingVolume.set(debounceKey, setTimeout(async () => {
           pendingVolume.delete(debounceKey);
           try {
+            if (!await hasGroupBus(productionId, flowId, capturedAudioBlockId, chIdx, msg.grpBus)) {
+              rejectMissingGroup();
+              return;
+            }
+            const routed = await isChannelRouted(productionId, doc, capturedAudioBlockId, chIdx);
+            const assigned = grpSendByProduction.get(productionId)?.get(`ch${chIdx + 1}_grp${msg.grpBus}`)?.enabled ?? false;
             const s = await makeStromClient();
+            noteRoutingWrite(productionId);
             await s.flows.updateBlockProperties(flowId, capturedAudioBlockId, {
-              properties: { [`ch${chIdx + 1}_to_grp${msg.grpBus}`]: msg.enabled },
-            });
+              properties: {
+                // An unassigned group is not in channelRoutingProps: close it explicitly.
+                [`ch${chIdx + 1}_to_grp${msg.grpBus}`]: routed && assigned,
+                ...channelRoutingProps(productionId, chIdx + 1, routed),
+              },
+            }).finally(() => noteRoutingWrite(productionId));
             // Confirm to all clients what reached Strom (the debounced final value).
             broadcast(productionId, { type: 'GRP_SEND_STATE', elementId: msg.elementId, grpBus: msg.grpBus, level: msg.level, enabled: msg.enabled, applied: true });
           } catch (err) {
