@@ -937,12 +937,46 @@ function stromChannelRouted(chNum: number, props: Record<string, unknown>): bool
 // ---------------------------------------------------------------------------
 
 /**
- * Per-production set of mixerInput values that have AFV enabled.
- * Populated by AFV_SET messages from the frontend. Only channels in this set
- * have their routing updated on cuts — channels not in the set are under
- * manual operator control and are never touched by the switcher.
+ * Per-production set of mixerInput values that have AFV enabled, and the flow it
+ * belongs to. Changed by AFV_SET messages and saved on the production doc, so
+ * that a restart of this server keeps it; read through followedInputs(). Only
+ * channels in this set have their routing updated on cuts — channels not in the
+ * set are under manual operator control and are never touched by the switcher.
  */
-const afvChannelsByProduction = new Map<string, Set<string>>()
+const afvChannelsByProduction = new Map<string, { flowId?: string; inputs: Set<string> }>()
+
+/**
+ * The inputs that follow the picture. Where memory holds none for the doc's
+ * flow, they are loaded from the doc; those saved for another flow are ignored,
+ * so a new activation starts with none.
+ */
+function followedInputs(productionId: string, doc: ProductionDoc): Set<string> {
+  const flowId = doc.stromFlowId
+  let held = afvChannelsByProduction.get(productionId)
+  if (!held || (held.flowId && flowId && held.flowId !== flowId)) {
+    const saved = flowId && doc.audioFollow?.flowId === flowId ? doc.audioFollow.inputs : []
+    held = { flowId, inputs: new Set(saved) }
+    afvChannelsByProduction.set(productionId, held)
+  }
+  held.flowId ??= flowId
+  return held.inputs
+}
+
+/** One save at a time per production, so quick toggles do not conflict. */
+const followSaves = new Map<string, Promise<void>>()
+
+/** Saves the followed inputs as they are when the write is made. */
+function saveFollowedInputs(productionId: string): void {
+  const save = (followSaves.get(productionId) ?? Promise.resolve())
+    .then(() => persistMixerMutation(productionId, 'AFV_SET', (doc) => {
+      const held = afvChannelsByProduction.get(productionId)
+      // Gone, or another flow's, after a deactivation.
+      if (!held?.flowId || held.flowId !== doc.stromFlowId) return doc
+      return { ...doc, audioFollow: { flowId: held.flowId, inputs: [...held.inputs].sort() } }
+    }))
+    .catch((err) => console.warn('[controller] save audio follow error:', err))
+  followSaves.set(productionId, save)
+}
 
 /**
  * Per-production set of elementIds (e.g. "ch1") whose ON/OFF is currently OFF.
@@ -1115,9 +1149,9 @@ function channelRoutingProps(productionId: string, chNum: number, routed: boolea
  * owns the channel, otherwise not manually muted. Gates group sends (#730).
  */
 async function isChannelRouted(productionId: string, doc: ProductionDoc, audioBlockId: string, chIdx: number): Promise<boolean> {
-  const afvSet = afvChannelsByProduction.get(productionId)
+  const afvSet = followedInputs(productionId, doc)
   let askStrom = false
-  if (afvSet && afvSet.size > 0) {
+  if (afvSet.size > 0) {
     const channel = (await loadAudioChannels(doc.sources)).find((c) => c.channel === chIdx)
     if (channel && afvSet.has(channel.assignment.mixerInput)) {
       const { pgm } = getTally(productionId)
@@ -1354,7 +1388,8 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
       const numChannels = typeof rawNumCh === 'number' ? rawNumCh
         : typeof rawNumCh === 'string' ? parseInt(rawNumCh, 10)
         : 0;
-      // A channel that follow already holds off the mix is not an operator's mute.
+      // A channel that follow already holds off the mix is not an operator's
+      // mute. One on program and closed is.
       const audioChannels = await loadAudioChannels(doc.sources ?? []);
       const writesBefore = routingWritesByProduction.get(productionId);
       const { properties } = await strom.flows.getBlockProperties(flowId, audioBlockId);
@@ -1364,9 +1399,10 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
       if (routingWritesByProduction.get(productionId) !== writesBefore) throw new Error('routing changed during the read');
 
       const muted = new Set<string>();
-      const following = afvChannelsByProduction.get(productionId);
+      const following = followedInputs(productionId, doc);
+      const { pgm } = getTally(productionId);
       const followed = new Set(audioChannels
-        .filter((c) => following?.has(c.assignment.mixerInput))
+        .filter((c) => following.has(c.assignment.mixerInput) && c.assignment.mixerInput !== pgm)
         .map((c) => `ch${c.channel + 1}`));
       const levels = channelLevelsByProduction.get(productionId) ?? new Map<string, number>();
       // A level already cached is an operator's move, newer than the read.
@@ -1395,8 +1431,9 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
       channelLevelsByProduction.set(productionId, levels);
       mutedElementsByProduction.set(productionId, muted);
       activeFlowIdByProduction.set(productionId, flowId);
-      if (!afvChannelsByProduction.has(productionId)) afvChannelsByProduction.set(productionId, new Set());
       broadcastAudioState(productionId, numChannels, muted, stromMuteState('main', properties));
+      // Also to sockets whose connect snapshot could not read Strom.
+      for (const mixerInput of following) broadcast(productionId, { type: 'AFV_STATE', mixerInput, enabled: true });
       for (const send of readBack) broadcast(productionId, { type: 'GRP_SEND_STATE', ...send, level: 1, enabled: true });
       // Assignments made before the read to a bus this mixer turns out to lack.
       for (const [key, { level }] of sends) {
@@ -1808,7 +1845,7 @@ async function applyAudioFollow(
   rampDownMs = 50,
 ): Promise<void> {
   // Default to empty set — an uninitialised registry never routes all channels.
-  const afvChannels = afvChannelsByProduction.get(productionId) ?? new Set<string>();
+  const afvChannels = followedInputs(productionId, doc);
   const properties: Record<string, unknown> = {};
   const ramp_ms_overrides: Record<string, number> = {};
   const toMainChanges = new Map<number, boolean>();
@@ -3081,13 +3118,11 @@ export async function handleMessage(
     case 'AFV_SET': {
       // Register or deregister this mixer input in the per-production AFV set
       // so that applyAudioFollow knows which channels to route on cuts.
-      if (!afvChannelsByProduction.has(productionId)) {
-        afvChannelsByProduction.set(productionId, new Set());
-      }
-      const afvSet = afvChannelsByProduction.get(productionId)!;
+      const afvSet = followedInputs(productionId, doc);
 
       if (msg.enabled) {
         afvSet.add(msg.mixerInput);
+        saveFollowedInputs(productionId);
         // Immediately apply routing based on current tally so the channel
         // doesn't have to wait for the next cut to take effect.
         if (doc.stromFlowId && ctx.audioBlockId) {
@@ -3124,6 +3159,7 @@ export async function handleMessage(
         }
       } else {
         afvSet.delete(msg.mixerInput);
+        saveFollowedInputs(productionId);
         // No Strom call here — the frontend sends AUDIO_SET mute immediately after
         // AFV_SET disable to set the desired routing state (ON → open, OFF → closed).
         // Letting AFV_SET touch to_main_vol_N would race with that message.
@@ -4205,7 +4241,7 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
             }
             // Send current AFV state to this connecting client so it can restore
             // its store without the operator having to re-enable AFV per strip.
-            const currentAfvSet = afvChannelsByProduction.get(id) ?? new Set<string>();
+            const currentAfvSet = followedInputs(id, connectDoc);
             for (const mixerInput of currentAfvSet) {
               socket.send(JSON.stringify({ type: 'AFV_STATE', mixerInput, enabled: true }));
             }
