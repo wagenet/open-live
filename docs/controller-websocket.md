@@ -55,16 +55,23 @@ connection:
   so relayed `CLIP_STATE` updates arrive only while an operator connection is open.
 
 Before any operator has connected, the snapshot's `AUDIO_STATE` mute values come from
-Strom's `chN_to_main` routing rather than the server's mute registry.
+Strom's routing rather than the server's mute registry: a channel is reported muted when
+neither `chN_to_main` nor any `chN_to_grpG` send is open (a grouped channel has `chN_to_main`
+closed while live).
 
 ## Audio state after a restart or activation
 
 Strom keeps running through a restart of Open Live, so the first operator connection
 writes no fader or routing. It reads them from Strom (`chN_fader`, `main_fader`,
-`chN_to_main`, `main_mute`) and broadcasts them as `AUDIO_STATE`. A newly activated flow
-is built at full level, unmuted and routed to main. When the read fails, no `AUDIO_STATE`
-value is made up: the server tries again, at intervals growing from 1 s to 10 s, while an
-operator stays connected, and broadcasts the values once it has them.
+`chN_to_main`, `chN_to_grpG`, `main_mute`) and broadcasts them as `AUDIO_STATE`. A newly
+activated flow is built at full level, unmuted and routed to main. When the read fails, no
+`AUDIO_STATE` value is made up: the server tries again, at intervals growing from 1 s to
+10 s, while an operator stays connected, and broadcasts the values once it has them.
+
+Group assignments are also held only in memory. Every open `chN_to_grpG` send is read back as
+an assignment and reported as `GRP_SEND_STATE`. A send closed because its channel was muted or
+off air cannot be read back: that assignment is forgotten, so opening the channel routes it
+straight to main.
 
 Audio follow (`AFV_STATE`) is held only in memory and is off after a restart. A channel it
 had taken off program then reads as muted until an operator opens it or turns follow on.
@@ -170,7 +177,7 @@ otherwise ignored. The inbound type union (`src/ws/controller.ts`):
 | `AFL_SET` | `elementId: string`, `enabled: boolean` | After-fade listen on a strip |
 | `AUX_SEND_SET` | `elementId: string`, `auxBus: number`, `level: number`, `enabled: boolean`, `pre?: boolean` | Set a per-channel aux send |
 | `AUX_MASTER_SET` | `auxBus: number`, `volume: number`, `muted: boolean` | Set an aux bus master fader |
-| `GRP_SEND_SET` | `elementId: string`, `grpBus: number`, `level: number`, `enabled: boolean` | Set a per-channel group send |
+| `GRP_SEND_SET` | `elementId: string`, `grpBus: number`, `level: number`, `enabled: boolean` | Set a per-channel group send (assignment). Strom gets `enabled && routed`: a muted or AFV-off-air channel keeps its send closed until it is unmuted or goes on air; the assignment itself is kept and broadcast as sent. A channel in one or more groups reaches the program only through them (`ch{N}_to_main` closed), so the same Strom update also moves the channel between the direct path and its groups. A `grpBus` the show's mixer does not have changes no routing: `GRP_SEND_STATE` with `enabled: false` is sent, and an `enabled: true` request gets `NACK` (or `ERROR` without a `cmdId`) |
 | `GRP_MASTER_SET` | `grpBus: number`, `volume: number`, `muted: boolean` | Set a group bus master fader |
 | `MONITOR_SET` | `volume: number`, `muted: boolean` | Set the operator monitor bus fader |
 | `SOURCE_OFFSET_SET` | `mixerInput: string`, `offsetMs: number` | Set a per-source video time offset |
@@ -213,7 +220,7 @@ are emitted from `src/ws/controller.ts` and `src/services/meter-relay.ts`:
 | `DSK_STATE` | `layer: number`, `visible: boolean` | A DSK layer toggles; also replayed on connect |
 | `MACRO_EXECUTED` | `macroId: string` | A macro completed successfully |
 | `MACRO_ERROR` | `macroId: string`, `failedActionIndex: number`, `error: string` | A macro action failed (sent to originating socket) |
-| `AUDIO_STATE` | `elementId: string`, `property: 'volume' \| 'mute'`, `value: unknown` | A channel/main fader or mute changes; also replayed on connect; also broadcast for each audio-follow-video channel whose `chN_to_main` is switched at a cut (`property: 'mute'`, `value` = !routed, as reported by Strom) |
+| `AUDIO_STATE` | `elementId: string`, `property: 'volume' \| 'mute'`, `value: unknown` | A channel/main fader or mute changes; also replayed on connect; also broadcast for each audio-follow-video channel whose routing is switched at a cut (`property: 'mute'`, `value` = !routed, where routed means `chN_to_main` or any `chN_to_grpG` is open, as reported by Strom) |
 | `AUDIO_PROC_STATE` | `elementId: 'chN' \| 'main'`, `stage: 'gain' \| 'hpf' \| 'gate' \| 'comp' \| 'eq' \| 'limiter'`, `params: {...}`, `applied?: true` | An audio processing stage changes (issue #527, OL-25). Broadcast optimistically on `AUDIO_PROC_SET`, then re-broadcast with `applied: true` once the debounced write reaches Strom. Replayed on connect for every stage that differs from default (params completed with the Strom defaults); a production that never set any processing replays nothing. |
 | `AFV_STATE` | `mixerInput: string`, `enabled: boolean` | AFV toggled for an input; also replayed on connect |
 | `AFV_RAMP_STATE` | `rampUpMs: number`, `rampDownMs: number` | AFV ramp times change; also sent on connect |
