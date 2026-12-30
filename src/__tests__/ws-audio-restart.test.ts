@@ -446,4 +446,17 @@ describe('MAIN muted when the server restarted', () => {
     const next = await connect([...docs.keys()].at(-1)!);
     expect(shown(next.frames)['main.volume']).toBe(0.6);
   });
+
+  it('keeps no level read while a newer mute is fading it down', async () => {
+    mixer = { ...MUTED };
+    const client = await connect(newProduction());
+    const send = (value: boolean) => client.ws.send(JSON.stringify({ type: 'AUDIO_SET', elementId: 'main', property: 'mute', value }));
+    send(false);
+    send(true);
+    await waitFor(() => patches.length === 2);
+    // Mid-fade, as Strom reports it: not yet muted, fader part way down.
+    Object.assign(mixer, { main_mute: false, main_fader: 0.03 });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(shown(client.frames)).not.toHaveProperty(['main.volume']);
+  });
 });
