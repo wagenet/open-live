@@ -261,4 +261,27 @@ describe('activation failure force-stops the meter/clip relays on the dying flow
       state: 'paused',
     });
   });
+
+  it('an aborted run retracts no layer, so it cannot undo a newer run', async () => {
+    currentDoc = { ...currentDoc, graphicAssignments: [{ graphicId: 'gfx', dskInput: 'dsk_in_0', onAtStart: true }] };
+    const activation = { ...makeActivationResult('flow-A', 'mixer-A'), dskLayersOnAtStart: [0] } as ReturnType<typeof makeActivationResult>;
+    const pollA = makeDeferred<{ flow: Record<string, unknown> }>();
+    mockActivateStromFlow.mockResolvedValue(activation);
+    mockStromFlowsGet.mockReturnValueOnce(pollA.promise).mockReturnValue(new Promise(() => {}));
+    vi.mocked(resetDskState).mockClear();
+
+    const app = await buildServer();
+    const post = (action: string) => app.inject({ method: 'POST', url: `/api/v1/productions/prod-435/${action}` });
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
+    await post('activate');
+    await flush();
+    await post('deactivate');
+    await post('activate');
+    await flush();
+    pollA.resolve({ flow: { id: 'flow-A', running: true, blocks: [] } });
+    await flush();
+
+    expect(vi.mocked(resetDskState).mock.calls).toEqual([['prod-435', [0], [0]], ['prod-435', [0], [0]]]);
+    await post('deactivate');
+  });
 });

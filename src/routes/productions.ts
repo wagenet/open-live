@@ -982,6 +982,9 @@ async function runActivationFlow(
     await discardTamsKey(strom, productionId, key);
   };
 
+  // Layers this run has reported to controllers, so a run that fails can take them back.
+  let dskLayers: number[] = [];
+
   // Force-stop the meter and clip relays bound to this run's (dying) flow,
   // mirroring deactivate (issue #435). A controller connecting while status is
   // still 'activating' starts both relays on `stromFlowId` (the connect path
@@ -991,11 +994,8 @@ async function runActivationFlow(
   // client gets METER_DATA / LOUDNESS_DATA / reactive CLIP_STATE until every
   // controller disconnects. Passing the flow id records it as retired so a later
   // start on it rebinds to the new flow. No-op before any flow was created.
-  // Layers this run has reported to controllers, so a run that dies can take them back.
-  let dskLayers: number[] = [];
   const forceStopRelaysForDyingFlow = (): void => {
     if (!stromFlowId) return;
-    if (dskLayers.length > 0) resetDskState(productionId, dskLayers, []);
     forceStopMeterRelay(productionId, stromFlowId);
     forceStopClipRelay(productionId, stromFlowId);
   };
@@ -1405,6 +1405,8 @@ async function runActivationFlow(
     // without this they stay bound to the dead flow and the next successful
     // activation never moves them.
     forceStopRelaysForDyingFlow();
+    // Not on the abort paths: deactivate clears this, and a newer run may own it by now.
+    if (dskLayers.length > 0) resetDskState(productionId, dskLayers, []);
     await stopLiveRecordingUpload(productionId);
     if (stromFlowId) stopTamsCaptureTracking(productionId, stromFlowId);
     if (stromFlowId) stopAudioMapTracking(productionId, stromFlowId);
