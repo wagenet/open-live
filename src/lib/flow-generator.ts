@@ -1094,6 +1094,9 @@ export async function activateStromFlow(
     // be applied here rather than over the live block-properties PATCH — hence
     // the "takes effect on next activation" note on the HPF on/off control.
     Object.assign(props, buildStromPropsFromStore(production.audioProcessing));
+    // Set at build time so no sound reaches the main mix before an operator unmutes it.
+    // A config import stores values unvalidated, so the string counts too.
+    if (production.values?.start_muted === true || production.values?.start_muted === 'true') props['main_mute'] = true;
     audioMixerBlock['properties'] = props;
   }
 

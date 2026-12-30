@@ -1541,6 +1541,13 @@ const ProductionValues = z
         message: `pgm_quality_preset must be one of: ${PGM_QUALITY_PRESETS.join(', ')}`,
       });
     }
+    if (values['start_muted'] !== undefined && typeof values['start_muted'] !== 'boolean') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['start_muted'],
+        message: 'start_muted must be a boolean',
+      });
+    }
     const multiviewLayout = values['multiview_layout'];
     if (
       multiviewLayout !== undefined &&

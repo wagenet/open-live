@@ -475,7 +475,9 @@ components:
         activation (OL-121). `large` needs a Strom whose vision mixer offers
         `multiview_layout` (strom#1967); an older Strom keeps the standard
         layout and the production gets a `multiview-layout-not-applied`
-        activation warning.
+        activation warning. `start_muted` (boolean; anything else is a 400 on
+        update) builds the audio mixer with the main mix muted, from the next
+        activation. Aux buses and guest return feeds are not muted.
       additionalProperties:
         oneOf:
           - type: string
