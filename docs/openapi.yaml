@@ -1590,6 +1590,8 @@ components:
               dskInput:
                 type: string
                 example: dsk_in_0
+              onAtStart:
+                type: boolean
         graphics:
           type: array
           description: The production's own overlays. `active` is not written; overlays restore as off.
@@ -2213,6 +2215,13 @@ components:
           type: string
         dskInput:
           type: string
+        onAtStart:
+          type: boolean
+          description: >-
+            Activation turns this DSK layer on as soon as the flow has started.
+            Absent means off. Takes effect at the next activation. The program
+            can show without the graphic until the graphic's page has loaded
+            and drawn, which is the main part of the delay.
 
     ProductionOutputAssignment:
       type: object
@@ -2404,6 +2413,7 @@ components:
         the production is live. Clients should ignore unknown `type` values.
       oneOf:
         - $ref: '#/components/schemas/RecordingNoAudioWarning'
+        - $ref: '#/components/schemas/GraphicNotOnAtStartWarning'
         - $ref: '#/components/schemas/AudioStreamNotAppliedWarning'
         - $ref: '#/components/schemas/InputRecordingInputsWarning'
         - $ref: '#/components/schemas/InputRecordingUnsupportedSourceWarning'
@@ -2416,6 +2426,7 @@ components:
         propertyName: type
         mapping:
           recording-no-audio: '#/components/schemas/RecordingNoAudioWarning'
+          graphic-not-on-at-start: '#/components/schemas/GraphicNotOnAtStartWarning'
           audio-stream-not-applied: '#/components/schemas/AudioStreamNotAppliedWarning'
           input-recording-unavailable: '#/components/schemas/InputRecordingInputsWarning'
           input-recording-no-output: '#/components/schemas/InputRecordingInputsWarning'
@@ -2624,6 +2635,21 @@ components:
         mixerInput:
           type: string
         sourceId:
+          type: string
+        message:
+          type: string
+
+    GraphicNotOnAtStartWarning:
+      type: object
+      description: >-
+        A graphic assignment with `onAtStart` could not be turned on. The
+        production is on air with that DSK layer off.
+      required: [type, dskInput, message]
+      properties:
+        type:
+          type: string
+          enum: [graphic-not-on-at-start]
+        dskInput:
           type: string
         message:
           type: string
@@ -5570,6 +5596,11 @@ paths:
                 dskInput:
                   type: string
                   minLength: 1
+                onAtStart:
+                  type: boolean
+                  description: >-
+                    Turn the layer on when the production is next activated.
+                    Posting a pad again without it clears it.
       responses:
         '200':
           description: Assignment created

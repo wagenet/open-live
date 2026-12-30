@@ -1261,6 +1261,8 @@ export interface ProductionSourceAssignment {
 export interface ProductionGraphicAssignment {
   graphicId: string;  // references GraphicDoc._id
   dskInput: string;   // DSK pad name (e.g. 'dsk_in_0', 'dsk_in_1')
+  /** Activation turns this layer on as soon as the flow has started. Absent means off. */
+  onAtStart?: boolean;
 }
 
 export type PipelineStatus = 'stopped' | 'running';
@@ -1323,6 +1325,8 @@ export type AudioStreamNotAppliedReason =
  */
 export type ActivationWarning =
   | { type: 'recording-no-audio'; message: string }
+  /** A graphic marked `onAtStart` could not be turned on; `dskInput` is off. */
+  | { type: 'graphic-not-on-at-start'; dskInput: string; message: string }
   /** Inputs asked to record, but this Strom has no Live Recorder (or `RECORDING_BLOCK=recorder`). */
   | { type: 'input-recording-unavailable'; mixerInputs: string[]; message: string }
   /** Inputs asked to record, but the production has no `recording` output. */

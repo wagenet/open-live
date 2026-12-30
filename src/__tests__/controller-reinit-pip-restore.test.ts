@@ -82,7 +82,7 @@ process.env['STROM_URL'] = `http://127.0.0.1:${(stromServer.address() as Address
 afterAll(() => { stromEvents.close(); stromServer.closeAllConnections(); stromServer.close(); });
 
 const { buildServer } = await import('../server.js');
-const { reinitConnectedControllers, clearAudioState, clearPipState } = await import('../ws/controller.js');
+const { reinitConnectedControllers, clearAudioState, clearPipState, resetDskState } = await import('../ws/controller.js');
 const { setTally } = await import('../services/tally.service.js');
 const { forceStopMeterRelay, getMeterRelayRefCount } = await import('../services/meter-relay.js');
 const { forceStopClipRelay } = await import('../services/clip-relay.js');
@@ -238,5 +238,15 @@ describe('restoring a saved PiP layout into a new flow', () => {
     await connect();
     await until(() => puts('flow-a').length === 2);
     expect(puts('flow-a').map((r) => [r.body.bg, r.body.zones[0]?.sources])).toEqual([[0, [1]], [1, undefined]]);
+  });
+});
+
+describe('DSK state of a new flow', () => {
+  it('replaces what an earlier run left, so a connecting client is told only the new layers', async () => {
+    productionDocs.set(PROD, stoppedDoc());
+    resetDskState(PROD, [1], [1]);
+    resetDskState(PROD, [0, 2], [0]);
+    const { got } = await connect('?mode=watch');
+    expect(got.filter((m) => m.type === 'DSK_STATE').map((m) => [m.layer, m.visible])).toEqual([[0, true], [2, false]]);
   });
 });

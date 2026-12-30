@@ -69,6 +69,7 @@ vi.mock('../ws/controller.js', () => ({
   default: async () => {},
   clearAudioState: vi.fn(),
   clearPipState: vi.fn(),
+  resetDskState: vi.fn(),
   clearFxState: vi.fn(),
   clearClipStateForProduction: vi.fn(),
   reinitConnectedControllers: vi.fn().mockResolvedValue(undefined),
@@ -179,6 +180,8 @@ function push(event: FlowEvent): void {
   for (const handler of [...messageHandlers]) handler(event);
 }
 
+const { resetDskState } = await import('../ws/controller.js');
+
 describe('activation failure force-stops the meter/clip relays on the dying flow (issue #435)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -197,6 +200,7 @@ describe('activation failure force-stops the meter/clip relays on the dying flow
     mockActivateStromFlow.mockReturnValue(activateDeferred.promise);
     mockStromFlowsGet.mockReturnValue(pollDeferred.promise);
 
+    currentDoc = { ...currentDoc, graphicAssignments: [{ graphicId: 'gfx', dskInput: 'dsk_in_0', onAtStart: true }] };
     const app = await buildServer();
     const flush = async (n = 6) => {
       for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
@@ -208,7 +212,7 @@ describe('activation failure force-stops the meter/clip relays on the dying flow
     await flush();
 
     // Flow is created and persisted on the doc (status still 'activating').
-    activateDeferred.resolve(makeActivationResult('flow-A', 'mixer-A'));
+    activateDeferred.resolve({ ...makeActivationResult('flow-A', 'mixer-A'), dskLayersOnAtStart: [0] } as ReturnType<typeof makeActivationResult>);
     await flush();
     expect(currentDoc.stromFlowId).toBe('flow-A');
     expect(currentDoc.status).toBe('activating');
@@ -229,6 +233,8 @@ describe('activation failure force-stops the meter/clip relays on the dying flow
     await flush();
     expect(currentDoc.status).toBe('inactive');
     expect(currentDoc.stromFlowId).toBeUndefined();
+    // The layer reported on for the dead flow is taken back.
+    expect(vi.mocked(resetDskState).mock.calls).toEqual([['prod-435', [0], [0]], ['prod-435', [0], []]]);
 
     // The next activation brings up flow-B and its controllers start relays on
     // it. Because flow-A was force-stopped + recorded retired, these move the
@@ -254,5 +260,28 @@ describe('activation failure force-stops the meter/clip relays on the dying flow
       mixerInput: 'video_in_1',
       state: 'paused',
     });
+  });
+
+  it('an aborted run retracts no layer, so it cannot undo a newer run', async () => {
+    currentDoc = { ...currentDoc, graphicAssignments: [{ graphicId: 'gfx', dskInput: 'dsk_in_0', onAtStart: true }] };
+    const activation = { ...makeActivationResult('flow-A', 'mixer-A'), dskLayersOnAtStart: [0] } as ReturnType<typeof makeActivationResult>;
+    const pollA = makeDeferred<{ flow: Record<string, unknown> }>();
+    mockActivateStromFlow.mockResolvedValue(activation);
+    mockStromFlowsGet.mockReturnValueOnce(pollA.promise).mockReturnValue(new Promise(() => {}));
+    vi.mocked(resetDskState).mockClear();
+
+    const app = await buildServer();
+    const post = (action: string) => app.inject({ method: 'POST', url: `/api/v1/productions/prod-435/${action}` });
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); };
+    await post('activate');
+    await flush();
+    await post('deactivate');
+    await post('activate');
+    await flush();
+    pollA.resolve({ flow: { id: 'flow-A', running: true, blocks: [] } });
+    await flush();
+
+    expect(vi.mocked(resetDskState).mock.calls).toEqual([['prod-435', [0], [0]], ['prod-435', [0], [0]]]);
+    await post('deactivate');
   });
 });

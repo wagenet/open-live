@@ -22,7 +22,7 @@ import { FEEDS_SOURCE_ID_MAX, FEEDS_SOURCES_MAX, firstUnassignedFeedSource, isOu
 import { PREVIEW_STREAM_TYPES } from '../lib/commentator-preview.js';
 import { setTally, broadcast, getSubscriberCount, getWatcherCount } from '../services/tally.service.js';
 import { clearProductionPflState } from '../services/pfl-state.js';
-import { clearPipState, clearAudioState, clearFxState, clearClipStateForProduction, reinitConnectedControllers } from '../ws/controller.js';
+import { clearPipState, clearAudioState, clearFxState, clearClipStateForProduction, reinitConnectedControllers, resetDskState } from '../ws/controller.js';
 import { forceStopMeterRelay } from '../services/meter-relay.js';
 import { forceStopClipRelay } from '../services/clip-relay.js';
 import { config } from '../config.js';
@@ -982,6 +982,9 @@ async function runActivationFlow(
     await discardTamsKey(strom, productionId, key);
   };
 
+  // Layers this run has reported to controllers, so a run that fails can take them back.
+  let dskLayers: number[] = [];
+
   // Force-stop the meter and clip relays bound to this run's (dying) flow,
   // mirroring deactivate (issue #435). A controller connecting while status is
   // still 'activating' starts both relays on `stromFlowId` (the connect path
@@ -1087,6 +1090,12 @@ async function runActivationFlow(
       await discardDyingFlowTamsKey(strom);
       return;
     }
+    // Before the flow id is stored, so no operator can have toggled a layer of this run yet.
+    dskLayers = (doc.graphicAssignments ?? []).flatMap((g) => {
+      const index = /^dsk_in_(\d+)$/.exec(g.dskInput)?.[1];
+      return index === undefined ? [] : [Number(index)];
+    });
+    resetDskState(productionId, dskLayers, activation.dskLayersOnAtStart ?? []);
     // Snapshot the recording's upload target when anything records (issue
     // #534): deactivate uploads to this, not to whatever the assignments say by
     // then. Program and input recorders are independent (OL-86, spec Q1): a
@@ -1396,6 +1405,8 @@ async function runActivationFlow(
     // without this they stay bound to the dead flow and the next successful
     // activation never moves them.
     forceStopRelaysForDyingFlow();
+    // Not on the abort paths: deactivate clears this, and a newer run may own it by now.
+    if (dskLayers.length > 0) resetDskState(productionId, dskLayers, []);
     await stopLiveRecordingUpload(productionId);
     if (stromFlowId) stopTamsCaptureTracking(productionId, stromFlowId);
     if (stromFlowId) stopAudioMapTracking(productionId, stromFlowId);
@@ -1674,6 +1685,7 @@ function sendRecordRefusal(reply: FastifyReply, refusal: RecordRefusal): Fastify
 const GraphicAssignmentInput = z.object({
   graphicId: z.string().min(1),
   dskInput: dskInputSchema,
+  onAtStart: z.boolean().optional(),
 });
 
 /**
@@ -2207,7 +2219,11 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
   // before) is re-read and retried on 409 instead of failing the DSK write (#761).
   fastify.post<{ Params: { id: string } }>('/api/v1/productions/:id/graphics', async (req, reply) => {
     const body = GraphicAssignmentInput.parse(req.body);
-    const assignment: ProductionGraphicAssignment = { graphicId: body.graphicId, dskInput: body.dskInput };
+    const assignment: ProductionGraphicAssignment = {
+      graphicId: body.graphicId,
+      dskInput: body.dskInput,
+      ...(body.onAtStart !== undefined && { onAtStart: body.onAtStart }),
+    };
     try {
       const written = await mutateProductionDoc(req.params.id, (doc) => {
         const current = doc.graphicAssignments ?? [];

@@ -99,6 +99,7 @@ vi.mock('../ws/controller.js', () => ({
   default: async () => {},
   clearAudioState: vi.fn(),
   clearPipState: vi.fn(),
+  resetDskState: vi.fn(),
   clearFxState: vi.fn(),
   clearClipStateForProduction: vi.fn(),
   reinitConnectedControllers: vi.fn().mockResolvedValue(undefined),

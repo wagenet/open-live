@@ -1470,6 +1470,16 @@ export async function reinitConnectedControllers(productionId: string): Promise<
 }
 
 /**
+ * Set the DSK layer state to `assigned` layers with those in `on` turned on, and
+ * tell connected clients about each. Layers are 0-based, as in `DSK_STATE`.
+ */
+export function resetDskState(productionId: string, assigned: number[], on: number[]): void {
+  const layers = Object.fromEntries(assigned.map((layer) => [layer, on.includes(layer)]))
+  dskLayersByProduction.set(productionId, layers)
+  for (const layer of assigned) broadcast(productionId, { type: 'DSK_STATE', layer, visible: layers[layer] })
+}
+
+/**
  * Flush all PiP state on deactivation — zone configs, pgm/pvw selection.
  * Strom resets its own PiP config on flow teardown, so preserving zones would
  * cause a UI/Strom mismatch on restart.
