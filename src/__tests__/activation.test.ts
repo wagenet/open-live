@@ -34,6 +34,7 @@ vi.mock('../ws/controller.js', () => ({
   // the mock is missing exports and the handler throws (→ 500) instead of 200.
   clearAudioState: vi.fn(),
   clearPipState: vi.fn(),
+  resetDskState: vi.fn(),
   clearFxState: vi.fn(),
   clearClipStateForProduction: vi.fn(),
   reinitConnectedControllers: vi.fn().mockResolvedValue(undefined),

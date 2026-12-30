@@ -816,7 +816,11 @@ class ImportBuilder {
         ...(a.record !== undefined ? { record: a.record } : {}),
       }];
     });
-    const graphicAssignments = prod.graphicAssignments.map((g) => ({ graphicId: this.ref(g.graphicRef)!, dskInput: g.dskInput }));
+    const graphicAssignments = prod.graphicAssignments.map((g) => ({
+      graphicId: this.ref(g.graphicRef)!,
+      dskInput: g.dskInput,
+      ...(g.onAtStart !== undefined ? { onAtStart: g.onAtStart } : {}),
+    }));
     const outputAssignments = this.outputAssignments(prod, sources, sourceId);
     const macros: Macro[] = prod.macros.map((m) => {
       const id = this.newId('macro');

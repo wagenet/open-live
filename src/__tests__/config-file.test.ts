@@ -307,6 +307,16 @@ describe('buildProductionConfigFile', () => {
     expect(file.dependencies.outputs.find((o) => o.ref === 'output-rtmp')!.secretSet).toBe(true);
   });
 
+  it('keeps a graphic assignment\'s onAtStart', () => {
+    const file = buildProductionConfigFile(
+      { ...seedProduction(), graphicAssignments: [{ graphicId: 'gfx-score', dskInput: 'dsk_in_0', onAtStart: true }] },
+      seedData(),
+      META,
+    );
+    expect(ProductionConfigFileSchema.parse(file).production.graphicAssignments)
+      .toEqual([{ graphicRef: 'gfx-score', dskInput: 'dsk_in_0', onAtStart: true }]);
+  });
+
   it('handles a fresh production with nothing assigned', () => {
     const file = buildProductionConfigFile(
       { ...seedProduction(), sources: [], graphicAssignments: undefined, outputAssignments: undefined, pipConfigs: undefined, graphics: [], macros: [], audioProcessing: undefined, values: undefined },

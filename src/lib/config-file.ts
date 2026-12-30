@@ -290,7 +290,7 @@ export const ProductionItemSchema = z.object({
   name,
   values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
   sources: z.array(ProductionSourceAssignmentItemSchema),
-  graphicAssignments: z.array(z.object({ graphicRef: ref, dskInput: z.string().min(1).max(20) })),
+  graphicAssignments: z.array(z.object({ graphicRef: ref, dskInput: z.string().min(1).max(20), onAtStart: z.boolean().optional() })),
   /** The production's own overlays. `active` is not saved: they restore as off. */
   graphics: z.array(z.object({ ref, name: z.string(), template: z.string(), params: z.record(z.string(), z.unknown()) })),
   outputAssignments: z.array(OutputAssignmentItemSchema),
@@ -743,7 +743,7 @@ export function buildProductionConfigFile(
   const graphicAssignments = (prod.graphicAssignments ?? []).flatMap((g) => {
     if (!graphicsById.has(g.graphicId)) return [];
     usedGraphics.add(g.graphicId);
-    return [{ graphicRef: g.graphicId, dskInput: g.dskInput }];
+    return [{ graphicRef: g.graphicId, dskInput: g.dskInput, ...(g.onAtStart !== undefined ? { onAtStart: g.onAtStart } : {}) }];
   });
 
   // `feeds` name sources by id; only those on a pad written above are kept

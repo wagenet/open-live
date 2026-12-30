@@ -126,6 +126,23 @@ element with `properties.url = graphic.url`, formats it to the programme resolut
 into the mixer's `dsk_in_N` pad, and sets `num_dsk_inputs` on the vision mixer so the pad
 exists. So the graphic's URL is fetched and rendered by the pipeline, not by the browser.
 
+### Starting with a graphic on
+
+A layer is off after activation unless its assignment has `onAtStart: true`:
+
+```
+POST /api/v1/productions/:id/graphics
+{ "graphicId": "...", "dskInput": "dsk_in_0", "onAtStart": true }
+```
+
+Activation then turns the layer on right after the Strom flow starts, and controllers get
+`DSK_STATE`. If Strom refuses the request, the production still goes on air and
+`activationWarnings` holds `graphic-not-on-at-start`.
+
+This does not guarantee a covered first frame. The graphic's page has to load before it draws
+anything (about half a second for a small static page on a fast machine), and a page that
+fades in or waits for data takes longer. A source that is live at once shows until then.
+
 ## Authoring a graphic
 
 There are two ways to produce the `url` you register.

@@ -45,6 +45,8 @@ import { scrubbedErrorMessage, truncateText } from './secret-scrub.js';
 export interface ActivationResult {
   flowId: string;
   mixerBlockId: string | null;
+  /** 0-based DSK layers turned on right after the flow started (`onAtStart` graphics). */
+  dskLayersOnAtStart?: number[];
   audioMixerBlockId: string | null;
   /** ID of the builtin.loudness block inserted after the audio mixer main_out — used by meter relay */
   loudnessMainBlockId: string | null;
@@ -1562,6 +1564,8 @@ export async function activateStromFlow(
 
   // Build cefsrc elements for each graphic assignment (DSK overlays).
   const graphicAssignments = production.graphicAssignments ?? [];
+  // 0-based DSK indexes to turn on once the flow has started.
+  const dskOnAtStart = new Set<number>();
   if (graphicAssignments.length > 0 && mixerBlockId) {
     const graphicsDb = getGraphicsDb();
     let maxDskIndex = -1;
@@ -1579,8 +1583,17 @@ export async function activateStromFlow(
       try {
         graphic = await graphicsDb.get(assignment.graphicId) as unknown as GraphicDoc;
       } catch {
+        // Also a failed read, so an `onAtStart` cover is never dropped in silence.
+        if (assignment.onAtStart) {
+          warnings.push({
+            type: 'graphic-not-on-at-start',
+            dskInput: assignment.dskInput,
+            message: `The graphic on DSK ${dskIndex + 1} could not be loaded. It is not on air.`,
+          });
+        }
         continue; // skip graphics that no longer exist
       }
+      if (assignment.onAtStart) dskOnAtStart.add(dskIndex);
 
       const elemId = `e-dsk-${dskIndex}-${endpointSuffix}`;
       const fmtId = `b-dsk-fmt-${dskIndex}-${endpointSuffix}`;
@@ -2377,6 +2390,30 @@ export async function activateStromFlow(
     });
   }
 
+  // First thing after the start: the program is already running. Strom has no
+  // build property for this, so it cannot be part of the flow.
+  const dskLayersOnAtStart: number[] = [];
+  if (mixerBlockId && !options.signal?.aborted) {
+    await Promise.all([...dskOnAtStart].sort((a, b) => a - b).map(async (dskIndex) => {
+      try {
+        // Strom numbers DSK layers from 1, the pad names from 0.
+        await strom.mixer.toggleDsk(flowId, mixerBlockId, { dsk: dskIndex + 1, enabled: true });
+        dskLayersOnAtStart.push(dskIndex);
+      } catch (err) {
+        console.warn('[flow-generator] Could not turn a DSK layer on at start', {
+          productionId: production._id,
+          dsk: dskIndex + 1,
+          err: truncateText(scrubbedErrorMessage(err, tamsSecrets), 200),
+        });
+        warnings.push({
+          type: 'graphic-not-on-at-start',
+          dskInput: `dsk_in_${dskIndex}`,
+          message: `The graphic on DSK ${dskIndex + 1} could not be turned on at start. It is off.`,
+        });
+      }
+    }));
+  }
+
   // Every id of each TAMS flow in the running flow → that flow's output part
   // (issue #701). None when the §4.6 fallback dropped the TAMS blocks.
   if (tamsParts && tamsOutput) {
@@ -2431,6 +2468,7 @@ export async function activateStromFlow(
     returnWhepEntries,
     previewWhepEntries,
     mixerInputMap,
+    ...(dskLayersOnAtStart.length > 0 ? { dskLayersOnAtStart } : {}),
     ...(multiviewBuild ? { multiviewBuild } : {}),
     ...(tamsCaptureRun ? { tamsCaptureRun } : {}),
     ...(tamsKeyRecorded ? { tamsCredentialKey: flowId } : {}),
