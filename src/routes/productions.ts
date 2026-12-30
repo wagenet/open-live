@@ -1464,6 +1464,13 @@ const ProductionValues = z
         message: `clock must be one of: ${[...CLOCK_TYPES].join(', ')}`,
       });
     }
+    if (values['start_muted'] !== undefined && typeof values['start_muted'] !== 'boolean') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['start_muted'],
+        message: 'start_muted must be a boolean',
+      });
+    }
   });
 
 const ProductionPatch = z.object({

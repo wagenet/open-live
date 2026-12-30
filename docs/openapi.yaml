@@ -468,6 +468,11 @@ components:
 
     ConfigValues:
       type: object
+      description: >-
+        Free-form production settings. Among them, `start_muted` (boolean;
+        anything else is a 400 on update) builds the audio mixer with the main
+        mix muted, from the next activation. Aux buses and guest return feeds
+        are not muted.
       additionalProperties:
         oneOf:
           - type: string
