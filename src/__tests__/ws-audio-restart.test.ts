@@ -353,3 +353,36 @@ describe('first operator connect with no audio state in memory', () => {
   });
 
 });
+
+describe('MAIN muted when the server restarted', () => {
+  // Strom mutes MAIN by ramping its fader to 0 and puts it back on unmute.
+  const MUTED = { ...CREW, main_mute: true, main_fader: 0 };
+
+  it('reports no MAIN level while muted, and the restored one after the unmute', async () => {
+    mixer = { ...MUTED };
+    const client = await connect(newProduction());
+    expect(shown(client.frames)['main.mute']).toBe(true);
+    expect(shown(client.frames)).not.toHaveProperty(['main.volume']);
+
+    client.ws.send(JSON.stringify({ type: 'AUDIO_SET', elementId: 'main', property: 'mute', value: false }));
+    await waitFor(() => patches.length === 1);
+    mixer['main_fader'] = 0.6;
+    await waitFor(() => shown(client.frames)['main.volume'] === 0.6);
+
+    const next = await connect([...docs.keys()].at(-1)!);
+    expect(shown(next.frames)['main.volume']).toBe(0.6);
+  });
+
+  it('keeps no level read while a newer mute is fading it down', async () => {
+    mixer = { ...MUTED };
+    const client = await connect(newProduction());
+    const send = (value: boolean) => client.ws.send(JSON.stringify({ type: 'AUDIO_SET', elementId: 'main', property: 'mute', value }));
+    send(false);
+    send(true);
+    await waitFor(() => patches.length === 2);
+    // Mid-fade, as Strom reports it: not yet muted, fader part way down.
+    Object.assign(mixer, { main_mute: false, main_fader: 0.03 });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(shown(client.frames)).not.toHaveProperty(['main.volume']);
+  });
+});
