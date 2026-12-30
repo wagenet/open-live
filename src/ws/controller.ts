@@ -1349,6 +1349,36 @@ export function clearAudioState(productionId: string): void {
 }
 
 /**
+ * Strom mutes MAIN by ramping `main_fader` to 0 and restores the level itself on
+ * unmute, so 0 on a muted MAIN is not where the fader stands.
+ */
+function mainFaderHidden(props: Record<string, unknown>): boolean {
+  return props['main_mute'] === true && props['main_fader'] === 0
+}
+
+/** Longer than Strom's mute ramp when the command names none (30 ms there). */
+const UNMUTE_SETTLE_MS = 100
+
+/**
+ * Reads MAIN's level once Strom has ramped it back up after an unmute, for a
+ * server that restarted while MAIN was muted and so holds no level for it.
+ */
+function readMainLevelAfterUnmute(productionId: string, strom: StromClient, flowId: string, blockId: string, rampMs: number): void {
+  const levels = channelLevelsByProduction.get(productionId)
+  if (!levels || levels.has('main')) return
+  setTimeout(() => {
+    void strom.flows.getBlockProperties(flowId, blockId).then(({ properties }) => {
+      const level = properties?.['main_fader']
+      // A deactivate replaces the map, and an operator's move is newer than this read.
+      if (channelLevelsByProduction.get(productionId) !== levels || levels.has('main')) return
+      if (typeof level !== 'number' || mainFaderHidden(properties)) return
+      levels.set('main', level)
+      broadcast(productionId, { type: 'AUDIO_STATE', elementId: 'main', property: 'volume', value: level })
+    }).catch((err) => console.warn('[controller] main level read after unmute error:', err))
+  }, rampMs + UNMUTE_SETTLE_MS)
+}
+
+/**
  * Tells every connected socket the mixer state just read from Strom. Levels come
  * from the cache, so a fader moved while the read was in flight is reported
  * where the operator put it.
@@ -1438,7 +1468,7 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
         keepLevel(`ch${i}`);
         if (!followed.has(`ch${i}`) && stromMuteState(`ch${i}`, properties)) muted.add(`ch${i}`);
       }
-      keepLevel('main');
+      if (!mainFaderHidden(properties)) keepLevel('main');
       // An open group send is the only record of an assignment made before a
       // restart. A cached entry is the operator's and newer than the read.
       const sends = grpSendByProduction.get(productionId) ?? new Map<string, { level: number; enabled: boolean }>();
@@ -3042,6 +3072,7 @@ export async function handleMessage(
           if (failed && !writes.overlapped) ws.send(JSON.stringify(frame));
           else if (state !== writes.shown) broadcast(productionId, frame);
           else if (failed) ws.send(JSON.stringify(frame));
+          if (elementId === 'main' && !state) readMainLevelAfterUnmute(productionId, strom, flowId, blockId, msg.ramp_ms ?? 0);
         }
       } catch (err) {
         console.warn('[controller] Strom audio update error:', err);
@@ -4179,7 +4210,8 @@ const controllerWs: FastifyPluginAsync = async (fastify) => {
             // Restore main fader level
             const cachedMain = levelCache?.get('main');
             const stromMain = blockProps?.properties['main_fader'];
-            const mainVolume = cachedMain ?? (typeof stromMain === 'number' ? stromMain : undefined);
+            const mainVolume = cachedMain
+              ?? (typeof stromMain === 'number' && !mainFaderHidden(blockProps?.properties ?? {}) ? stromMain : undefined);
             if (mainVolume !== undefined) {
               socket.send(JSON.stringify({ type: 'AUDIO_STATE', elementId: 'main', property: 'volume', value: mainVolume }));
             }

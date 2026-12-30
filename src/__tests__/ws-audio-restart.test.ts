@@ -427,3 +427,23 @@ describe('inputs that follow the picture, after a restart', () => {
     await waitFor(() => following(frames).length === 2);
   });
 });
+
+describe('MAIN muted when the server restarted', () => {
+  // Strom mutes MAIN by ramping its fader to 0 and puts it back on unmute.
+  const MUTED = { ...CREW, main_mute: true, main_fader: 0 };
+
+  it('reports no MAIN level while muted, and the restored one after the unmute', async () => {
+    mixer = { ...MUTED };
+    const client = await connect(newProduction());
+    expect(shown(client.frames)['main.mute']).toBe(true);
+    expect(shown(client.frames)).not.toHaveProperty(['main.volume']);
+
+    client.ws.send(JSON.stringify({ type: 'AUDIO_SET', elementId: 'main', property: 'mute', value: false }));
+    await waitFor(() => patches.length === 1);
+    mixer['main_fader'] = 0.6;
+    await waitFor(() => shown(client.frames)['main.volume'] === 0.6);
+
+    const next = await connect([...docs.keys()].at(-1)!);
+    expect(shown(next.frames)['main.volume']).toBe(0.6);
+  });
+});
