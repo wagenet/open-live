@@ -1348,6 +1348,9 @@ function mainFaderHidden(props: Record<string, unknown>): boolean {
   return props['main_mute'] === true && props['main_fader'] === 0
 }
 
+/** Counts MAIN mute commands, so a pending level read gives way to a newer one. */
+const mainMuteCommands = new Map<string, number>()
+
 /** Longer than Strom's mute ramp when the command names none (30 ms there). */
 const UNMUTE_SETTLE_MS = 100
 
@@ -1358,11 +1361,15 @@ const UNMUTE_SETTLE_MS = 100
 function readMainLevelAfterUnmute(productionId: string, strom: StromClient, flowId: string, blockId: string, rampMs: number): void {
   const levels = channelLevelsByProduction.get(productionId)
   if (!levels || levels.has('main')) return
+  const command = mainMuteCommands.get(productionId)
+  // A newer mute ramps the fader down again, and Strom reports it unmuted until the ramp ends.
+  const superseded = () => mainMuteCommands.get(productionId) !== command
+    || channelLevelsByProduction.get(productionId) !== levels || levels.has('main')
   setTimeout(() => {
     void strom.flows.getBlockProperties(flowId, blockId).then(({ properties }) => {
       const level = properties?.['main_fader']
-      // A deactivate replaces the map, and an operator's move is newer than this read.
-      if (channelLevelsByProduction.get(productionId) !== levels || levels.has('main')) return
+      // Also superseded by a deactivate (new map) or an operator's fader move.
+      if (superseded()) return
       if (typeof level !== 'number' || mainFaderHidden(properties)) return
       levels.set('main', level)
       broadcast(productionId, { type: 'AUDIO_STATE', elementId: 'main', property: 'volume', value: level })
@@ -3059,6 +3066,7 @@ export async function handleMessage(
           muteWritesInFlight.set(muteKey, writes);
           if (requested) mutedSet?.add(elementId);
           else mutedSet?.delete(elementId);
+          if (elementId === 'main') mainMuteCommands.set(productionId, (mainMuteCommands.get(productionId) ?? 0) + 1);
           let failure: unknown;
           let applied = false;
           let unclear = false;
