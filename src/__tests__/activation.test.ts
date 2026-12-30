@@ -43,6 +43,12 @@ vi.mock('../ws/controller.js', () => ({
 // Mock flow-generator
 // ---------------------------------------------------------------------------
 
+const mockDropWaitingCues = vi.fn();
+vi.mock('../lib/clip-control.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/clip-control.js')>()),
+  dropWaitingCues: (id: string) => mockDropWaitingCues(id),
+}));
+
 const mockActivateStromFlow = vi.fn();
 const mockDeactivateStromFlow = vi.fn();
 
@@ -168,6 +174,20 @@ describe('POST /api/v1/productions/:id/activate', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFind.mockResolvedValue({ docs: [] });
+  });
+
+  it('drops a Cue still waiting from the run before', async () => {
+    const doc = makeProductionDoc();
+    mockGet.mockResolvedValue(doc);
+    mockInsert.mockResolvedValue({ rev: '2-bcd', ok: true, id: doc._id });
+    mockActivateStromFlow.mockResolvedValue('flow-abc');
+    mockStromFlowsGet.mockResolvedValue({ flow: { id: 'flow-abc', state: 'idle' } });
+
+    const app = await buildServer();
+    await app.inject({ method: 'POST', url: '/api/v1/productions/prod-test-1/activate' });
+
+    expect(mockDropWaitingCues).toHaveBeenCalledWith('prod-test-1');
+    await app.close();
   });
 
   it('returns 200 with status "activating" immediately', async () => {

@@ -277,3 +277,82 @@ describe('WS connect snapshot — CLIP_STATE (spec §3)', () => {
     expect(messages.find((m) => m.type === 'SNAPSHOT_END')).toBeDefined();
   });
 });
+
+describe('reconnect re-cue beside operator commands', () => {
+  const ws = { send: vi.fn() } as unknown as import('@fastify/websocket').WebSocket;
+  let release: () => void;
+  let interceptor: typeof fetch;
+
+  /** Holds the preflight of `url` open until `release` is called. */
+  function hold(url: string) {
+    interceptor = globalThis.fetch;
+    const answer = new Promise<void>((resolve) => { release = resolve; });
+    const held = vi.fn();
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === url) { held(); await answer; }
+      return interceptor(input, init);
+    }) as typeof fetch;
+    return held;
+  }
+  afterEach(() => { globalThis.fetch = interceptor; });
+
+  beforeEach(() => {
+    productionDocs.set(PROD, makeProductionDoc({ clipCues: { video_in_0: { clipId: 'src-clip' } } }));
+    sourceDocs.set('src-b', { ...sourceDocs.get('src-clip')!, _id: 'src-b', address: JSON.stringify({ type: 'url', url: CLIP_URL_B }) });
+    playerState = { state: 'paused', duration_ns: 12_000_000_000, position_ns: 0 };
+  });
+
+  it('does not drop an operator cue that is still waiting', async () => {
+    const held = hold(CLIP_URL_B);
+    const cue = handleMessage(PROD, ws, JSON.stringify({ type: 'CLIP_CUE', mixerInput: 'video_in_0', clipId: 'src-b' }), {});
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    await connectAndCollect(PROD);
+    release();
+    await cue;
+    expect(playlistBodies.at(-1)).toContain(CLIP_URL_B);
+  });
+
+  it('gives way to an operator command sent while it waits', async () => {
+    const held = hold(CLIP_URL);
+    const connected = connectAndCollect(PROD, 2000);
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    await handleMessage(PROD, ws, JSON.stringify({ type: 'CLIP_STOP', mixerInput: 'video_in_0' }), {});
+    stromWrites.length = 0;
+    release();
+    const messages = await connected;
+    expect(playlistBodies).toEqual([]);
+    expect(messages.filter((m) => m.type === 'CLIP_STATE' && m.state === 'error')).toEqual([]);
+    // The socket still learns the slot's state.
+    expect(messages.some((m) => m.type === 'CLIP_STATE')).toBe(true);
+    expect(messages.some((m) => m.type === 'SNAPSHOT_END')).toBe(true);
+  });
+
+  it('sends the socket what a REST cue recorded while the re-cue waited', async () => {
+    const held = hold(CLIP_URL);
+    const connected = connectAndCollect(PROD, 2000);
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    const res = await app.inject({ method: 'POST', url: `/api/v1/productions/${PROD}/clips/video_in_0/cue`, payload: { clipId: 'src-b' } });
+    expect(res.statusCode).toBe(200);
+    release();
+    const messages = await connected;
+    expect(messages.filter((m) => m.type === 'CLIP_STATE').at(-1)).toMatchObject({ state: 'cued', clipId: 'src-b' });
+  });
+
+  it('waits at most 5 s for the clip URL whatever the operator limit is', async () => {
+    const { config } = await import('../config.js');
+    const was = config.clipPreflightTimeoutMs;
+    Object.assign(config, { clipPreflightTimeoutMs: 60_000 });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    interceptor = globalThis.fetch;
+    try {
+      await connectAndCollect(PROD);
+      expect(timeout).toHaveBeenCalledWith(5000);
+      expect(timeout).not.toHaveBeenCalledWith(60_000);
+      await handleMessage(PROD, ws, JSON.stringify({ type: 'CLIP_CUE', mixerInput: 'video_in_0' }), {});
+      expect(timeout).toHaveBeenCalledWith(60_000);
+    } finally {
+      timeout.mockRestore();
+      Object.assign(config, { clipPreflightTimeoutMs: was });
+    }
+  });
+});

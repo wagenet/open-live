@@ -23,6 +23,7 @@ import { PREVIEW_STREAM_TYPES } from '../lib/commentator-preview.js';
 import { setTally, broadcast, getSubscriberCount, getWatcherCount } from '../services/tally.service.js';
 import { clearProductionPflState } from '../services/pfl-state.js';
 import { clearPipState, clearAudioState, clearFxState, clearClipStateForProduction, reinitConnectedControllers } from '../ws/controller.js';
+import { dropWaitingCues } from '../lib/clip-control.js';
 import { forceStopMeterRelay } from '../services/meter-relay.js';
 import { forceStopClipRelay } from '../services/clip-relay.js';
 import { config } from '../config.js';
@@ -1989,6 +1990,8 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
         updatedAt: new Date().toISOString(),
       };
       const insertResponse = await getDb().insert(activatingDoc);
+      // A Cue accepted while the last run was stopping must not end in this one.
+      dropWaitingCues(doc._id);
       notifyProductionActivated(doc._id);
       emitProductionStatus(activatingDoc);
 

@@ -22,6 +22,8 @@
  *   - {@link ClipNotFoundError}     → 404 (no clip source / player block for this input)
  *   - {@link ClipNotActivatedError} → 409 (production not activated)
  *   - {@link ClipNotCuedError}      → 409 (play requested with nothing cued)
+ *   - {@link ClipCueSupersededError} → 409 (a later command on the slot arrived
+ *     while the Cue waited for its clip)
  *   - {@link ClipMediaError}        → 502 (clip URL unreachable, or media never
  *     loaded — issue #351)
  *   - `ClipReferenceNotImplementedError` (from clip-reference.ts) → 501 (tams)
@@ -65,6 +67,15 @@ export class ClipSlotPlayingError extends Error {
   constructor(message = 'Clip slot is playing; stop it before cueing another clip') {
     super(message);
     this.name = 'ClipSlotPlayingError';
+  }
+}
+
+/** Thrown when a later command or a deactivation overtook a Cue that was waiting for its clip (→ 409). */
+export class ClipCueSupersededError extends Error {
+  readonly statusCode = 409;
+  constructor(message = 'Cue dropped: the slot got another command, or the production stopped, while the clip was loading') {
+    super(message);
+    this.name = 'ClipCueSupersededError';
   }
 }
 
@@ -206,6 +217,44 @@ export async function resolveClipFile(source: SourceDoc): Promise<string> {
     }
   }
 }
+
+/** How many operator commands each clip player has had, by flow and block id. */
+const slotCommands = new Map<string, number>();
+
+/** Counts an operator command on a slot, which drops any Cue still waiting there. */
+function claimSlot(flowId: string, blockId: string): void {
+  const key = `${flowId}/${blockId}`;
+  slotCommands.set(key, (slotCommands.get(key) ?? 0) + 1);
+}
+
+/** How many times each production's clip state has been cleared (deactivation). */
+const clearedProductions = new Map<string, number>();
+
+/**
+ * Drops every Cue still waiting in a production: called at deactivation and
+ * again at activation, since a Cue can be accepted while the flow is stopping.
+ */
+export function dropWaitingCues(productionId: string): void {
+  clearedProductions.set(productionId, (clearedProductions.get(productionId) ?? 0) + 1);
+}
+
+/**
+ * Returns a check that, since this call, no operator command has reached the
+ * slot and the production has not been deactivated or activated.
+ */
+function watchSlot(productionId: string, flowId: string, blockId: string): () => boolean {
+  const key = `${flowId}/${blockId}`;
+  const seen = slotCommands.get(key);
+  const cleared = clearedProductions.get(productionId);
+  return () => slotCommands.get(key) === seen && clearedProductions.get(productionId) === cleared;
+}
+
+/**
+ * The longest the reconnect restore waits for a clip URL to answer. The socket
+ * gets no broadcasts until the restore ends, so a longer
+ * `CLIP_PREFLIGHT_TIMEOUT_MS` applies to operator Cues only.
+ */
+const RESTORE_PREFLIGHT_MAX_MS = 5000;
 
 /** Poll cadence (ms) for {@link waitForClipReady}'s post-cue duration wait. */
 const CUE_READY_POLL_INTERVAL_MS = 250;
@@ -383,6 +432,14 @@ export function mapPlayerState(
  * {@link preflightClipUrl} / {@link waitForClipReady} (issue #351). This means
  * `cueClip` throws {@link ClipMediaError} instead of ever reporting `cued` for
  * a clip whose media cannot be fetched or loaded.
+ *
+ * The preflight can take as long as `CLIP_PREFLIGHT_TIMEOUT_MS`, and the slot
+ * may be put on air meanwhile. A Cue that any later cue, play, pause, stop or
+ * seek of the slot, or a deactivation, overtakes there throws
+ * {@link ClipCueSupersededError}, and one that finds the slot playing throws {@link ClipSlotPlayingError}; neither
+ * touches the player. `restore` marks the reconnect re-cue, which yields to
+ * operator commands but drops none, may cue a playing slot, and waits at most
+ * {@link RESTORE_PREFLIGHT_MAX_MS}.
  */
 export async function cueClip(
   strom: StromClient,
@@ -390,12 +447,27 @@ export async function cueClip(
   source: SourceDoc,
   mixerInput: string,
   clipId?: string,
+  { restore = false }: { restore?: boolean } = {},
 ): Promise<ClipState> {
   const { flowId, blockId } = resolveClipTarget(doc, mixerInput);
+  if (!restore) claimSlot(flowId, blockId);
+  const isLatest = watchSlot(doc._id, flowId, blockId);
   const file = await resolveClipFile(source);
   const ref = deserializeClipReference(source.address);
   const objectLabel = ref.type === 's3' ? `bucket "${ref.bucket || config.minioBucket}", key "${ref.key}"` : undefined;
-  await preflightClipUrl(file, config.clipPreflightTimeoutMs, objectLabel);
+  const timeoutMs = restore
+    ? Math.min(config.clipPreflightTimeoutMs, RESTORE_PREFLIGHT_MAX_MS)
+    : config.clipPreflightTimeoutMs;
+  try {
+    await preflightClipUrl(file, timeoutMs, objectLabel);
+    if (!restore) await assertSlotNotPlaying(strom, doc, mixerInput);
+  } catch (err) {
+    // A dropped Cue must not mark the slot as failed under the later command.
+    if (!isLatest()) throw new ClipCueSupersededError();
+    throw err;
+  }
+  // Last, with no await before setPlaylist.
+  if (!isLatest()) throw new ClipCueSupersededError();
   await strom.player.setPlaylist(flowId, blockId, { files: [file] });
   await strom.player.goto(flowId, blockId, { index: 0 });
   // Park at frame 0: Strom's stop = pause + seek 0 (issue #350).
@@ -407,6 +479,7 @@ export async function cueClip(
 /** Play the currently cued clip (player.control({action:'play'})). */
 export async function playClip(strom: StromClient, doc: ProductionDoc, mixerInput: string, clipId?: string): Promise<ClipState> {
   const { flowId, blockId } = resolveClipTarget(doc, mixerInput);
+  claimSlot(flowId, blockId);
   // Tell the reactive relay that the imminent Strom `playing` push is a real
   // Play (not the goto-induced edge on a still-`cued` clip) so it is not
   // suppressed by the cued-clip guard (issue #350).
@@ -419,6 +492,7 @@ export async function playClip(strom: StromClient, doc: ProductionDoc, mixerInpu
 /** Pause the currently playing clip (player.control({action:'pause'})). */
 export async function pauseClip(strom: StromClient, doc: ProductionDoc, mixerInput: string, clipId?: string): Promise<ClipState> {
   const { flowId, blockId } = resolveClipTarget(doc, mixerInput);
+  claimSlot(flowId, blockId);
   await strom.player.control(flowId, blockId, { action: 'pause' });
   const player = await strom.player.getState(flowId, blockId);
   return mapPlayerState(mixerInput, player, { clipId });
@@ -427,6 +501,7 @@ export async function pauseClip(strom: StromClient, doc: ProductionDoc, mixerInp
 /** Stop the clip (player.control({action:'stop'})). */
 export async function stopClip(strom: StromClient, doc: ProductionDoc, mixerInput: string, clipId?: string): Promise<ClipState> {
   const { flowId, blockId } = resolveClipTarget(doc, mixerInput);
+  claimSlot(flowId, blockId);
   await strom.player.control(flowId, blockId, { action: 'stop' });
   const player = await strom.player.getState(flowId, blockId);
   return mapPlayerState(mixerInput, player, { clipId });
@@ -435,6 +510,7 @@ export async function stopClip(strom: StromClient, doc: ProductionDoc, mixerInpu
 /** Seek within the clip (player.seek({position_ns}); Strom expects nanoseconds). */
 export async function seekClip(strom: StromClient, doc: ProductionDoc, mixerInput: string, positionMs: number, clipId?: string): Promise<ClipState> {
   const { flowId, blockId } = resolveClipTarget(doc, mixerInput);
+  claimSlot(flowId, blockId);
   await strom.player.seek(flowId, blockId, { position_ns: positionMs * NS_PER_MS });
   const player = await strom.player.getState(flowId, blockId);
   return mapPlayerState(mixerInput, player, { clipId });
