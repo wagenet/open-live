@@ -69,6 +69,8 @@ const PROPS_PATH = `/api/flows/${FLOW}/blocks/${AUDIO_BLOCK}/properties`;
 let mixerState: Record<string, unknown> = {};
 // Keys Strom refuses to change, keeping its current value.
 const refusedKeys = new Set<string>();
+// Answer a PATCH with the values from before it, as Strom does while it ramps.
+let replyBeforeRamp = false;
 const patches: Array<{ properties: Record<string, unknown>; ramp_ms_overrides?: Record<string, number> }> = [];
 
 const stromServer: Server = createServer((req, res) => {
@@ -99,11 +101,13 @@ const stromServer: Server = createServer((req, res) => {
         ...(body['ramp_ms_overrides'] ? { ramp_ms_overrides: body['ramp_ms_overrides'] as Record<string, number> } : {}),
       });
       const rejected: Record<string, string> = {};
+      const before = { ...mixerState };
       for (const [key, value] of Object.entries(properties)) {
         if (refusedKeys.has(key)) rejected[key] = 'guarded';
         else mixerState[key] = value;
       }
-      const current = Object.fromEntries(Object.keys(properties).map((key) => [key, mixerState[key]]));
+      const reported = replyBeforeRamp ? before : mixerState;
+      const current = Object.fromEntries(Object.keys(properties).map((key) => [key, reported[key]]));
       res.end(JSON.stringify({ block_id: AUDIO_BLOCK, properties: current, rejected }));
       return;
     }
@@ -252,6 +256,7 @@ beforeEach(async () => {
   setTally(PROD, { pgm: null, pvw: null });
   mixerState = builtMixer();
   refusedKeys.clear();
+  replyBeforeRamp = false;
   patches.length = 0;
   productionDocs.clear();
   productionDocs.set(PROD, makeProductionDoc());
@@ -337,6 +342,21 @@ describe('a channel in a group reaches the program only through the group (#733)
     await setGroup(s, 1, 2, true);
     expect((await setMute(s, 1, false)).properties).toMatchObject({ ch1_to_main: false, ch1_to_grp2: true });
     expect(heardOnlyThroughGroups(1)).toBe(true);
+  });
+
+  it('an AFV cut reports a grouped channel by what it wrote, not by the values before the ramp', async () => {
+    const s = await openSocket();
+    await setGroup(s, 1, 1, true);
+    s.send({ type: 'AFV_SET', mixerInput: 'video_in_1', enabled: true });
+    await vi.waitFor(() => expect(mixerState['ch1_to_grp1']).toBe(false));
+    replyBeforeRamp = true;
+
+    for (const [mixerInput, muted] of [['video_in_1', false], ['video_in_2', true]] as const) {
+      const seen = s.messages.length;
+      s.send({ type: 'CUT', mixerInput });
+      await vi.waitFor(() => expect(s.messages.slice(seen).some(muteState(1, muted))).toBe(true));
+      expect(s.messages.slice(seen).some(muteState(1, !muted))).toBe(false);
+    }
   });
 
   it('an AFV channel in a group follows its source through the group, and clients are told it is live', async () => {

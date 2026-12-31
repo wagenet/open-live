@@ -1898,19 +1898,16 @@ async function applyAudioFollow(
     const result = await strom.flows.updateBlockProperties(stromFlowId, audioBlockId, { properties, ramp_ms_overrides })
       .catch((err) => { console.warn('[controller] audio follow error:', String(err)); return null; })
       .finally(() => noteRoutingWrite(productionId));
-    // Tell clients what actually reached Strom, in the same AUDIO_STATE mute shape
-    // as AFV_SET / manual mute (mute = reaches MAIN neither directly nor through
-    // a group, #733), instead of leaving them to infer the mix from AFV_STATE +
-    // TALLY (#452). Skipped when the write failed; a channel Strom refused is
-    // reported at the value it kept (as in #396), and omitted if Strom gave no
-    // value back for it.
+    // Tell clients what reached Strom, in the same AUDIO_STATE mute shape as
+    // AFV_SET / manual mute (mute = reaches MAIN neither directly nor through a
+    // group, #733), instead of leaving them to infer the mix from AFV_STATE +
+    // TALLY (#452). Skipped when the write failed or Strom refused a key of it.
     if (result) {
+      // Strom fades a switch over its ramp and reads the reply's values as the
+      // fade starts, so the values just written take their place.
+      const after = { ...result.properties, ...properties };
       for (const [channel, routed] of toMainChanges) {
-        const routingKeys = Object.keys(channelRoutingProps(productionId, channel + 1, routed));
-        const reported = stromChannelRouted(channel + 1, result.properties ?? {});
-        const rejected = routingKeys.some((key) => Object.prototype.hasOwnProperty.call(result.rejected ?? {}, key));
-        const actual = reported !== undefined ? reported : rejected ? null : routed;
-        if (actual === null) continue;
+        const actual = stromChannelRouted(channel + 1, after) ?? routed;
         broadcast(productionId, { type: 'AUDIO_STATE', elementId: `ch${channel + 1}`, property: 'mute', value: !actual });
       }
     }

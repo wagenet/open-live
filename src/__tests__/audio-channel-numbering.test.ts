@@ -56,6 +56,7 @@ vi.mock('../services/tally.service.js', async (importOriginal) => {
 const FLOW_ID = 'flow-audio-1';
 let createdFlow: Record<string, unknown> | null = null;
 const patches: Array<{ path: string; body: Record<string, unknown> }> = [];
+let patchReply: Record<string, unknown> = { success: true };
 
 const stromServer: Server = createServer((req, res) => {
   const chunks: Buffer[] = [];
@@ -71,7 +72,7 @@ const stromServer: Server = createServer((req, res) => {
       res.end(JSON.stringify({ flow: createdFlow }));
     } else {
       if (req.method === 'PATCH') patches.push({ path: req.url ?? '', body: body ?? {} });
-      res.end(JSON.stringify({ success: true }));
+      res.end(JSON.stringify(req.method === 'PATCH' ? patchReply : { success: true }));
     }
   });
 });
@@ -150,6 +151,7 @@ const MIXED = [
 beforeEach(() => {
   createdFlow = null;
   patches.length = 0;
+  patchReply = { success: true };
   mockProductionGet.mockReset();
 });
 
@@ -266,6 +268,37 @@ describe('audio channel numbering with test pattern sources', () => {
       const frames = vi.mocked(broadcast).mock.calls.map((c) => c[1] as Record<string, unknown>);
       expect(frames).toContainEqual({ type: 'AUDIO_STATE', elementId: ch2, property: 'mute', value: false });
       expect(frames).toContainEqual({ type: 'AUDIO_STATE', elementId: ch4, property: 'mute', value: true });
+    });
+  });
+
+  // Strom fades a routing switch over the ramp and reads the block back for its
+  // reply at once, so the reply holds the values from before the write.
+  it('CUT reports the mute it wrote while Strom still answers with the values before the ramp', async () => {
+    const { audioMixerId, channelByMixerInput } = await generate(MIXED);
+    setTally(PROD, { pgm: 'video_in_4', pvw: 'video_in_2' });
+
+    const ws = { send: vi.fn() } as unknown as import('@fastify/websocket').WebSocket;
+    const ctx = { audioBlockId: audioMixerId };
+    await handleMessage(PROD, ws, JSON.stringify({ type: 'AFV_SET', mixerInput: 'video_in_2', enabled: true }), ctx);
+    await handleMessage(PROD, ws, JSON.stringify({ type: 'AFV_SET', mixerInput: 'video_in_4', enabled: true }), ctx);
+    const n2 = channelByMixerInput['video_in_2'];
+    const n4 = channelByMixerInput['video_in_4'];
+    patchReply = {
+      block_id: audioMixerId,
+      properties: { [`ch${n2}_to_main`]: false, [`ch${n4}_to_main`]: true },
+      rejected: {},
+    };
+    vi.mocked(broadcast).mockClear();
+
+    await handleMessage(PROD, ws, JSON.stringify({ type: 'CUT', mixerInput: 'video_in_2' }), ctx);
+    await vi.waitFor(() => {
+      const mutes = vi.mocked(broadcast).mock.calls
+        .map((c) => c[1] as Record<string, unknown>)
+        .filter((f) => f['type'] === 'AUDIO_STATE');
+      expect(mutes).toEqual([
+        { type: 'AUDIO_STATE', elementId: `ch${n2}`, property: 'mute', value: false },
+        { type: 'AUDIO_STATE', elementId: `ch${n4}`, property: 'mute', value: true },
+      ]);
     });
   });
 });
