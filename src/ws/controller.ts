@@ -992,7 +992,9 @@ function saveFollowedInputs(productionId: string): void {
 }
 
 /**
- * Per-production set of elementIds (e.g. "ch1") whose ON/OFF is currently OFF.
+ * Per-production set of elementIds (e.g. "ch1") shown to clients as muted:
+ * those whose ON/OFF is OFF, and those audio follow holds off the program.
+ * A client that connects is told this set.
  * ON/OFF muting targets to_main_vol_N (routing layer) so that volume_N:mute
  * stays false — keeping the channel signal alive and meters visible even when
  * a strip is muted. This registry lets the backend restore mute state on
@@ -1405,16 +1407,15 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
         : 0;
       const audioChannels = await loadAudioChannels(doc.sources ?? []);
       const writesBefore = routingWritesByProduction.get(productionId);
-      // A channel that follow already holds off the mix is not an operator's
-      // mute. One on program and closed is.
       const following = followedInputs(productionId, doc);
       const { pgm } = getTally(productionId);
-      const heldOff = (input: string) => following.has(input) && input !== pgm;
+      const follows = audioChannels.filter((c) => following.has(c.assignment.mixerInput));
+      // A followed channel that does not yet sit where the program puts it.
+      const unsettled = (props: Record<string, unknown>) => pgm !== null && follows.some((c) =>
+        stromMuteState(`ch${c.channel + 1}`, props) === (c.assignment.mixerInput === pgm));
       let { properties } = await strom.flows.getBlockProperties(flowId, audioBlockId);
       // A cut names its program before it moves the sound.
-      if (audioChannels.some((c) => following.has(c.assignment.mixerInput)
-        && !heldOff(c.assignment.mixerInput)
-        && stromMuteState(`ch${c.channel + 1}`, properties ?? {}))) {
+      if (unsettled(properties ?? {})) {
         await new Promise((resolve) => setTimeout(resolve, FOLLOW_SETTLE_MS));
         ({ properties } = await strom.flows.getBlockProperties(flowId, audioBlockId));
       }
@@ -1425,9 +1426,6 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
       if (getTally(productionId).pgm !== pgm) throw new Error('program changed during the read');
 
       const muted = new Set<string>();
-      const followed = new Set(audioChannels
-        .filter((c) => heldOff(c.assignment.mixerInput))
-        .map((c) => `ch${c.channel + 1}`));
       const levels = channelLevelsByProduction.get(productionId) ?? new Map<string, number>();
       // A level already cached is an operator's move, newer than the read.
       const keepLevel = (elementId: string) => {
@@ -1436,7 +1434,7 @@ function adoptAudioState(productionId: string, retryMs = AUDIO_READ_RETRY_MS): P
       };
       for (let i = 1; i <= numChannels; i++) {
         keepLevel(`ch${i}`);
-        if (!followed.has(`ch${i}`) && stromMuteState(`ch${i}`, properties)) muted.add(`ch${i}`);
+        if (stromMuteState(`ch${i}`, properties)) muted.add(`ch${i}`);
       }
       keepLevel('main');
       // An open group send is the only record of an assignment made before a
@@ -1852,6 +1850,19 @@ async function resolveAudioChannelIndexes(doc: ProductionDoc, mixerInput: string
 // ---------------------------------------------------------------------------
 
 /**
+ * Records a 1-based channel's mute as audio follow left it and tells every
+ * client. Without a registry the mixer has not been read, and the read will
+ * take the state from Strom.
+ */
+function reportFollowMute(productionId: string, chNum: number, muted: boolean): void {
+  const elementId = `ch${chNum}`
+  const registry = mutedElementsByProduction.get(productionId)
+  if (muted) registry?.add(elementId)
+  else registry?.delete(elementId)
+  broadcast(productionId, { type: 'AUDIO_STATE', elementId, property: 'mute', value: muted })
+}
+
+/**
  * Updates the routing mute (to_main_vol_N:mute) for channels that have AFV
  * enabled so that only the PGM source is audible. Channels without AFV are
  * skipped — they remain under manual operator control via the ON/OFF button.
@@ -1908,7 +1919,7 @@ async function applyAudioFollow(
       const after = { ...result.properties, ...properties };
       for (const [channel, routed] of toMainChanges) {
         const actual = stromChannelRouted(channel + 1, after) ?? routed;
-        broadcast(productionId, { type: 'AUDIO_STATE', elementId: `ch${channel + 1}`, property: 'mute', value: !actual });
+        reportFollowMute(productionId, channel + 1, !actual);
       }
     }
   }
@@ -1934,9 +1945,7 @@ export type ReturnModeResult =
  *   4. broadcasts `RETURN_STATE` (the WS surface #301 completes; this is a
  *      minimal, correct hook — persist + apply + broadcast).
  *
- * NOTE: AFV-driven closures are re-mirrored continuously by applyAudioFollow, so
- * a channel AFV has taken off program self-corrects on the next cut; this switch
- * factors in operator mutes (the persistent off-program state) precisely.
+ * A channel that is muted or that AFV holds off program stays closed.
  */
 export async function applyReturnMode(
   productionId: string,
@@ -1976,8 +1985,8 @@ export async function applyReturnMode(
   if (rb && doc.stromFlowId && doc.audioMixerBlockId) {
     const numChannels = numAudioChannelsByProduction.get(productionId)
       ?? (await loadAudioChannels(doc.sources)).length;
-    // Honour operator mutes: a muted channel (element ch{N}) stays closed even in
-    // program mode. AFV self-corrects on the next cut via applyAudioFollow.
+    // A channel off program (muted, or held off by AFV) stays closed even in
+    // program mode.
     const muted = mutedElementsByProduction.get(productionId);
     const toMainByChannel = new Map<number, boolean>();
     for (let ch = 0; ch < numChannels; ch++) {
@@ -3152,19 +3161,16 @@ export async function handleMessage(
           const chIdxs = await resolveAudioChannelIndexes(doc, msg.mixerInput);
           if (chIdxs.length > 0) {
             const properties: Record<string, unknown> = {};
+            const routingKeys: string[] = [];
             for (const chIdx of chIdxs) {
-              // Clear this channel from the manual mute registry — AFV now owns routing.
-              // Broadcast the cleared mute so all clients (including the sender's own
-              // store for any reconnect scenario) reflect the correct state.
-              const elementId = `ch${chIdx + 1}`;
-              mutedElementsByProduction.get(productionId)?.delete(elementId);
-              broadcast(productionId, { type: 'AUDIO_STATE', elementId, property: 'mute', value: false });
               // Main, or the assigned groups, follow PGM (#730, #733).
-              Object.assign(properties, channelRoutingProps(productionId, chIdx + 1, isOnPgm));
+              const routing = channelRoutingProps(productionId, chIdx + 1, isOnPgm);
+              routingKeys.push(...Object.keys(routing));
+              Object.assign(properties, routing);
             }
             const strom = await makeStromClient();
             noteRoutingWrite(productionId);
-            await strom.flows.updateBlockProperties(doc.stromFlowId, `${ctx.audioBlockId}`, {
+            const applied = await strom.flows.updateBlockProperties(doc.stromFlowId, `${ctx.audioBlockId}`, {
               properties: {
                 ...properties,
                 // Mirror into returns in the same update (spec §"Mirror `to_main`").
@@ -3173,8 +3179,14 @@ export async function handleMessage(
                   new Map(chIdxs.map((chIdx) => [chIdx, isOnPgm])),
                 ),
               },
-            }).catch((err) => console.warn('[controller] AFV_SET routing error:', err));
+            }).then(() => true, (err) => {
+              console.warn('[controller] AFV_SET routing error:', err);
+              // Refused return-mirror sends alone leave the program routing applied.
+              return err instanceof StromPropertiesRejectedError && !routingKeys.some((key) => key in err.rejected);
+            });
             noteRoutingWrite(productionId);
+            // AFV now owns these channels: each is muted if it is off program.
+            if (applied) for (const chIdx of chIdxs) reportFollowMute(productionId, chIdx + 1, !isOnPgm);
           }
         }
       } else {

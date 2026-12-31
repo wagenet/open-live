@@ -356,6 +356,10 @@ describe('a channel in a group reaches the program only through the group (#733)
       s.send({ type: 'CUT', mixerInput });
       await vi.waitFor(() => expect(s.messages.slice(seen).some(muteState(1, muted))).toBe(true));
       expect(s.messages.slice(seen).some(muteState(1, !muted))).toBe(false);
+      // A client that connects now is told the same.
+      const late = await openSocket();
+      await vi.waitFor(() => expect(late.messages.some(muteState(1, muted))).toBe(true));
+      expect(late.messages.some(muteState(1, !muted))).toBe(false);
     }
   });
 
