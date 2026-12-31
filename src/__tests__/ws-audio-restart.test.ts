@@ -58,6 +58,8 @@ let strom: 'up' | 'down' | 'stopped' = 'up';
 let holdRead = false;
 let holdFlow = false;
 let readFails = false;
+/** The next writes answer this: an error status, or the keys Strom refuses. */
+let writeAnswer: { status: number } | { rejected: string } | null = null;
 let holdPip = false;
 let releasePip: (() => void) | null = null;
 let releaseRead: (() => void) | null = null;
@@ -87,6 +89,13 @@ const stromServer: Server = createServer((req, res) => {
       const { properties } = JSON.parse(Buffer.concat(chunks).toString() || '{}') as { properties?: Record<string, unknown> };
       patches.push(properties ?? {});
       if (strom === 'down') return send(500, { error: 'down' });
+      if (writeAnswer && 'status' in writeAnswer) return send(writeAnswer.status, { error: 'refused' });
+      if (writeAnswer) {
+        const applied = { ...properties };
+        delete applied[writeAnswer.rejected];
+        Object.assign(mixer, applied);
+        return send(200, { block_id: BLOCK, properties: { ...mixer }, rejected: { [writeAnswer.rejected]: 'refused' } });
+      }
       Object.assign(mixer, properties);
       return send(200, { block_id: BLOCK, properties: { ...mixer }, rejected: {} });
     }
@@ -194,6 +203,7 @@ beforeEach(async () => {
   holdRead = false;
   holdFlow = false;
   readFails = false;
+  writeAnswer = null;
   holdPip = false;
   releasePip = null;
   releaseRead = null;
@@ -274,7 +284,7 @@ describe('first operator connect with no audio state in memory', () => {
     expect(shown(second.frames)).toEqual(CREW_SHOWN);
   });
 
-  it('does not record a channel as muted when follow closed it before the read', async () => {
+  it('records a channel follow closed before the read as muted', async () => {
     readFails = true;
     const id = newProduction({ sources: [{ sourceId: '__test2__', mixerInput: 'video_in_1' }] });
     const client = await connect(id);
@@ -284,7 +294,7 @@ describe('first operator connect with no audio state in memory', () => {
     readFails = false;
     await waitFor(() => 'ch1.volume' in shown(client.frames));
     const later = await connect(id);
-    expect(shown(later.frames)['ch1.mute']).toBe(false);
+    expect(shown(later.frames)['ch1.mute']).toBe(true);
   });
 
   it('writes only the guest\'s own send for a return changed before any operator connects', async () => {
@@ -388,7 +398,7 @@ describe('inputs that follow the picture, after a restart', () => {
     const id = newProduction({ sources, audioFollow: saved, tally: { pgm: 'video_in_1', pvw: null } });
     const { ws, frames } = await connect(id);
     expect(following(frames)).toEqual(saved.inputs);
-    expect(shown(frames)).toMatchObject({ 'ch1.mute': false, 'ch2.mute': false });
+    expect(shown(frames)).toMatchObject({ 'ch1.mute': false, 'ch2.mute': true });
     expect(patches).toEqual([]);
     send(ws, { type: 'CUT', mixerInput: 'video_in_2' });
     await waitFor(() => mixer['ch2_to_main'] === true && mixer['ch1_to_main'] === false);
@@ -415,7 +425,7 @@ describe('inputs that follow the picture, after a restart', () => {
   it('reports a followed channel closed while on program as muted', async () => {
     mixer = { ...CREW, ch1_to_main: false, ch2_to_main: false };
     const id = newProduction({ sources, audioFollow: saved, tally: { pgm: 'video_in_1', pvw: null } });
-    expect(shown((await connect(id)).frames)).toMatchObject({ 'ch1.mute': true, 'ch2.mute': false });
+    expect(shown((await connect(id)).frames)).toMatchObject({ 'ch1.mute': true, 'ch2.mute': true });
   });
 
   it('reaches a socket that connected while the mixer could not be read', async () => {
@@ -425,5 +435,101 @@ describe('inputs that follow the picture, after a restart', () => {
     frames.length = 0;
     readFails = false;
     await waitFor(() => following(frames).length === 2);
+  });
+});
+
+describe('what a client that connects mid-show is told under audio follow', () => {
+  // ch1 is video_in_1 and ch2 is video_in_2.
+  const sources = [
+    { sourceId: '__test1__', mixerInput: 'video_in_1' },
+    { sourceId: '__test2__', mixerInput: 'video_in_2' },
+  ];
+  const send = (ws: WebSocket, message: Frame) => ws.send(JSON.stringify(message));
+  const open = { ...CREW, ch1_to_main: true, ch2_to_main: true };
+  /** A show with video_in_1 on program and both channels open. */
+  async function show(overrides: Record<string, unknown> = {}) {
+    mixer = { ...open };
+    const id = newProduction({ sources, tally: { pgm: 'video_in_1', pvw: null }, ...overrides });
+    return { id, ...(await connect(id)) };
+  }
+  const mutes = (frames: Frame[]) => {
+    const { 'ch1.mute': ch1, 'ch2.mute': ch2 } = shown(frames);
+    return { ch1, ch2 };
+  };
+  /** The mute rows sent in answer to one AFV_SET, which AFV_STATE ends. */
+  async function follow(client: { ws: WebSocket; frames: Frame[] }, mixerInput: string): Promise<Frame[]> {
+    client.frames.length = 0;
+    send(client.ws, { type: 'AFV_SET', mixerInput, enabled: true });
+    await waitFor(() => client.frames.some((f) => f.type === 'AFV_STATE'));
+    return client.frames.filter((f) => f.type === 'AUDIO_STATE').map((f) => ({ elementId: f['elementId'], value: f['value'] }));
+  }
+
+  it.each([false, true])('after a cut, the camera cut away from is muted (watch-only %s)', async (watch) => {
+    const client = await show();
+    await follow(client, 'video_in_1');
+    await follow(client, 'video_in_2');
+    expect(mutes((await connect(client.id, { watch })).frames)).toEqual({ ch1: false, ch2: true });
+
+    client.frames.length = 0;
+    send(client.ws, { type: 'CUT', mixerInput: 'video_in_2' });
+    await waitFor(() => shown(client.frames)['ch1.mute'] === true && shown(client.frames)['ch2.mute'] === false);
+    expect(mutes((await connect(client.id, { watch })).frames)).toEqual({ ch1: true, ch2: false });
+  });
+
+  it('turning follow on for an off-air input reports it muted, and for the one on air unmuted', async () => {
+    const client = await show();
+    expect(await follow(client, 'video_in_2')).toEqual([{ elementId: 'ch2', value: true }]);
+    expect(await follow(client, 'video_in_1')).toEqual([{ elementId: 'ch1', value: false }]);
+    expect(mutes((await connect(client.id)).frames)).toEqual({ ch1: false, ch2: true });
+  });
+
+  it('turning follow on for a hand-muted input on air reports it unmuted', async () => {
+    const client = await show();
+    send(client.ws, { type: 'AUDIO_SET', elementId: 'ch1', property: 'mute', value: true });
+    await waitFor(() => mixer['ch1_to_main'] === false);
+    expect(await follow(client, 'video_in_1')).toEqual([{ elementId: 'ch1', value: false }]);
+    expect(mutes((await connect(client.id)).frames)['ch1']).toBe(false);
+  });
+
+  it('turning follow on for an off-air input with two audio tracks reports both channels muted', async () => {
+    docs.set('cam-tracks', { _id: 'cam-tracks', type: 'source', name: 'Tracks', streamType: 'srt', audioTracks: [0, 1] });
+    const client = await show({ sources: [{ sourceId: 'cam-tracks', mixerInput: 'video_in_2' }] });
+    expect(await follow(client, 'video_in_2')).toEqual([{ elementId: 'ch1', value: true }, { elementId: 'ch2', value: true }]);
+    expect(mutes((await connect(client.id)).frames)).toEqual({ ch1: true, ch2: true });
+  });
+
+  it.each([400, 500])('reports no mute when Strom answers %i to turning follow on', async (status) => {
+    const client = await show();
+    writeAnswer = { status };
+    expect(await follow(client, 'video_in_2')).toEqual([]);
+    writeAnswer = null;
+    expect(mutes((await connect(client.id)).frames)['ch2']).toBe(false);
+  });
+
+  it('reports the mute when only a return send is refused', async () => {
+    const client = await show({
+      sources: [{ ...sources[0], returnFeed: { synced: 'program' } }, sources[1]],
+      returnBuses: [{ mixerInput: 'video_in_1', auxBus: 1, ownChannel: 0, mode: 'program' }],
+    });
+    writeAnswer = { rejected: 'ch2_aux1_level' };
+    expect(await follow(client, 'video_in_2')).toEqual([{ elementId: 'ch2', value: true }]);
+  });
+
+  it('keeps a channel follow holds off air out of a return whose mode changes', async () => {
+    const client = await show({
+      sources: [{ ...sources[0], returnFeed: { synced: 'program-minus' } }, sources[1]],
+      returnBuses: [{ mixerInput: 'video_in_1', auxBus: 1, ownChannel: 0, mode: 'program-minus' }],
+    });
+    await follow(client, 'video_in_2');
+    await applyReturnMode(client.id, 'video_in_1', 'program');
+    expect(mixer['ch2_aux1_level']).toBe(0);
+    expect(mixer['ch1_aux1_level']).toBe(1);
+  });
+
+  it('after a restart, waits for a followed camera whose sound a cut has yet to take off', async () => {
+    mixer = { ...open };
+    const id = newProduction({ sources, audioFollow: { flowId: FLOW, inputs: ['video_in_1', 'video_in_2'] }, tally: { pgm: 'video_in_1', pvw: null } });
+    setTimeout(() => { mixer['ch2_to_main'] = false; }, 150);
+    expect(mutes((await connect(id)).frames)).toEqual({ ch1: false, ch2: true });
   });
 });
